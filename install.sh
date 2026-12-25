@@ -1,7 +1,7 @@
 #!/bin/sh
-# 在雲端環境裝 Roa Tower 的程式：Setup script 貼一行（installer、report.py、tower.py 都由 Tower Worker 發，不從 GitHub 拿）
+# 在雲端環境裝 Roa Tower 的程式：Setup script 貼一行（installer、report.py、tower.py、tower_agent.py 都由 Tower Worker 發，不從 GitHub 拿）
 #   curl -fsSL <Tower 網址>/install.sh | sh -s -- <Tower 網址> [--no-report]
-# 裝 age、openssl（Linux 用 apt、Mac 用 Homebrew 的 openssl@3，缺才裝）；下載 tower.py 到 ~/.roa-tower/（領任務的循環）；有 Claude Code 時再下載 report.py 到
+# 裝 age、openssl（Linux 用 apt、Mac 用 Homebrew 的 openssl@3，缺才裝）；下載 tower.py、tower_agent.py 到 ~/.roa-tower/（領任務的循環、agent 任務）；有 Claude Code 時再下載 report.py 到
 # ~/.claude/cloud-inbox/、把 Stop／SessionEnd hook 寫進 ~/.claude/settings.json（回報用量；--no-report 不裝）。兩處都記下網址。
 # 任何一步失敗都只印出來、照樣結束碼 0：setup script 失敗會讓 session 開不起來，回報和派工不能拖垮工作。
 set -u
@@ -37,7 +37,7 @@ main() {
     fi
   fi
   mkdir -p "$TOWER" && chmod 700 "$TOWER" || return 1
-  fetch tower.py "$TOWER/tower.py" || return 1
+  fetch tower_agent.py "$TOWER/tower_agent.py" && fetch tower.py "$TOWER/tower.py" || return 1  # tower.py 後換：新的要用 tower_agent.py
   printf '%s\n' "$URL" > "$TOWER/url"
   echo "roa-tower: tower.py 裝好了（$TOWER/tower.py）"
   [ "$NO_REPORT" != --no-report ] || { echo "roa-tower: 照 --no-report 不裝回報用量的 hook"; return 0; }

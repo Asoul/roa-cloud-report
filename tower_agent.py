@@ -63,7 +63,15 @@ def save_current(cur: dict | None) -> None:
 
 
 def claim_agent() -> dict:
-    """領一張 agent 任務並準備好工作目錄：{"task": current 或 None, "stop", "wait", "did"}。"""
+    """領一張 agent 任務並準備好工作目錄：{"task": current 或 None, "stop", "wait", "did"}。手上已有一張就回那張；租約沒了的那張收掉再領。"""
+    agent_dir().mkdir(mode=0o700, parents=True, exist_ok=True)
+    agent_dir().chmod(0o700)
+    lock = (agent_dir() / "claim.lock").open("w")  # 函式結束才放：同時兩個 run 不會各領一張、互蓋 current.json
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    if (cur := agent_current()) and not cur.get("lost"):
+        return {"task": cur, "stop": False, "wait": 0, "did": None}
+    if cur:
+        finish_agent(cur, remember_it=False)
     reply, task = T.claim(T.AGENT_KINDS)
     if not task:
         return {"task": None, "stop": bool(reply.get("stop")), "wait": reply.get("wait", 60), "did": None}
@@ -91,8 +99,6 @@ def prepare_agent(task_id: str, lease: str, head: dict, body: dict, attempt: int
     if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 200_000 or not (schema is None or isinstance(schema, dict)):
         raise T.Rejected(f"{kind} 內容不對")
     base = agent_dir() / task_id
-    base.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    base.parent.chmod(0o700)
     shutil.rmtree(base, ignore_errors=True)
     base.mkdir(mode=0o700)
     repo_dir, where = None, f"這張不需要程式，答案寫進 `{base / 'report.md'}`。"
@@ -123,7 +129,6 @@ def prepare_agent(task_id: str, lease: str, head: dict, body: dict, attempt: int
            "repo": str(repo_dir) if repo_dir else None, "sha": body.get("sha"), "schema": schema is not None,
            "claimed_at": time.time(), "lease_seconds": lease_seconds}
     save_current(cur)
-    start_beat()
     T.write_status(agent_task=task_id)
     return cur
 
@@ -250,6 +255,7 @@ def finish_agent(cur: dict, remember_it: bool) -> int:
 
 
 def print_task(cur: dict) -> int:
+    start_beat()  # 背景程序被收掉（VM 休眠）後接回手上那張也要續租；已在跑的 beat 拿不到 flock 會自己結束
     base = Path(cur["dir"])
     print(f"tower: 手上有一張 {cur['kind']} 任務 {cur['id']}。")
     print(f"說明：{base / 'TASK.md'}" + (f"；工作目錄：{cur['repo']}" if cur.get("repo") else ""))
@@ -258,13 +264,8 @@ def print_task(cur: dict) -> int:
 
 
 def in_hand() -> int | None:
-    """手上有 agent 任務就印說明（結束碼 0）；租約沒了的那張收掉。沒有回 None。"""
-    cur = agent_current()
-    if cur and not cur.get("lost"):
-        return print_task(cur)
-    if cur:
-        finish_agent(cur, remember_it=False)
-    return None
+    """手上有 agent 任務就印說明（結束碼 0），沒有回 None（租約沒了的那張由 claim_agent 收掉）。"""
+    return print_task(cur) if (cur := agent_current()) and not cur.get("lost") else None
 
 
 def ask(quiet: bool = False) -> tuple[int | None, float]:

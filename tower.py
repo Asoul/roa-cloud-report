@@ -14,6 +14,8 @@
   tower.py once     只領一張、做完就結束（沒任務也結束）
   tower.py status   目前狀態與最近的紀錄
   tower.py ask      把 stdin 的一段文字加密送給 Mini（提問；Mini 收到後轉給人看，不會即時回）
+  tower.py publish <專案> <目錄> …、tower.py replies [--wait 分鐘]
+                    發版給 Mini（審過才存 GitHub、部署 Cloudflare）、看 Mini 的回覆；在 release.py（說明見那支檔頭）
 
 網址：環境變數 TOWER_URL，或 ~/.roa-tower/url（install.sh、enroll 寫的）。key 依序找：環境變數 TOWER_KEY（例如 Grok 的
 Runtime Secret）、~/.roa-tower/key（enroll 換來的，0600）；都沒有就靠雲端環境的 network secret 在 proxy 補 X-Inbox-Key（VM 裡看不到）。
@@ -481,7 +483,7 @@ def xcresults(work: Path, began: float, extra_env: dict | None = None) -> list:
     for bundle in sorted(work.rglob("*.xcresult")):
         if bundle.stat().st_mtime < cutoff or len(out) >= 5:
             continue
-        item = {"path": str(bundle.relative_to(work))}
+        item: dict = {"path": str(bundle.relative_to(work))}
         try:
             done = subprocess.run(["xcrun", "xcresulttool", "get", "test-results", "summary", "--path", str(bundle)],
                                   capture_output=True, text=True, timeout=300, env=run_env)
@@ -861,7 +863,7 @@ def enroll(args: list[str]) -> int:
     name = f"{PLATFORM} {os.uname()[1][:40]} {host_id()[:8]}"
     code, reply = call_json("POST", "/v1/enroll", {"token": token, "name": name})
     if code != 201 or not str(reply.get("key", "")).startswith("rtk_"):
-        print(f"tower: 報到失敗 HTTP {code} {reply.get('error')}（token 只能用一次、10 分鐘內有效；要一張新的）", file=sys.stderr)
+        print(f"tower: 報到失敗 HTTP {code} {reply.get('error')}（token 過期、用完或作廢；要一張新的）", file=sys.stderr)
         return 1
     write_private(KEY_FILE, reply.pop("key") + "\n")
     write_private(ENROLLED, json.dumps(reply))
@@ -869,10 +871,11 @@ def enroll(args: list[str]) -> int:
     log(f"報到成功：{reply.get('account')} key {reply.get('key_id')}")
     until = datetime.fromtimestamp(reply["expires"] / 1000, timezone.utc).isoformat(timespec="minutes")
     print(f"tower: 報到成功，帳號 {reply.get('account')}、key 編號 {reply.get('key_id')}、平台 {reply.get('platforms')}、"
-          f"類型 {reply.get('kinds')}，到 {until}（快到期會自己續）。key 存在 {KEY_FILE}（0600），不要印出來。")
-    if PLATFORM not in reply.get("platforms", []):
+          f"類型 {reply.get('kinds')}，到 {until}{'' if not reply.get('kinds') else '（快到期會自己續）'}。key 存在 {KEY_FILE}（0600），不要印出來。")
+    if reply.get("kinds") and PLATFORM not in reply.get("platforms", []):  # 沒有 kinds：只回報的 key（/report），不領工作，送用量交給 report.py
         print(f"tower: 注意：這台是 {PLATFORM}，但 key 只准 {reply.get('platforms')}，領不到任務。", file=sys.stderr)
-    print(f"下一步：執行 `{sys.executable} {ME} run --loop`（timeout 600000），照它最後一行說的做。")
+    print(f"下一步：執行 `{sys.executable} {ME} run --loop`（timeout 600000），照它最後一行說的做。" if reply.get("kinds") else
+          f"這把 key 只回報用量、不領工作，不用執行 run。下一步：`{sys.executable} ~/.claude/cloud-inbox/report.py send`。")
     return 0
 
 
@@ -905,6 +908,10 @@ if __name__ == "__main__":
         if rest[:1] == ["--minutes"] and len(rest) == 2 and re.fullmatch(r"\d+(\.\d+)?", rest[1]) and 0 < float(rest[1]) <= 600:
             sys.exit(hold(float(rest[1])))
         sys.exit(hold(9) if not rest else __doc__)
+    if sys.argv[1:2] in (["publish"], ["replies"]):  # 在同目錄的 release.py：install.sh 先裝好它才換 tower.py
+        sys.path.insert(0, str(ME.parent))
+        import release
+        sys.exit(getattr(release, sys.argv[1])(sys.modules[__name__], sys.argv[2:]))
     commands = {"run": agent_run, "loop": loop, "once": lambda: loop(single=True), "status": show_status, "ask": ask,
                 "beat": lambda: agent().agent_beat()}
     if len(sys.argv) >= 2 and sys.argv[1] == "done":

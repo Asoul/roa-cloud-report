@@ -1,8 +1,9 @@
 # roa-cloud-report（Roa Tower 的服務端程式）
 
-給雲端服務（Claude Code 雲端 session、Codex、Gemini、任何能跑 Python 又能發 HTTPS 的服務）用的兩支程式：
+給雲端服務（Claude Code 雲端 session、Codex、Gemini、任何能跑 Python 又能發 HTTPS 的服務）用的三支程式：
 
 - `tower.py`（agent 任務的流程在同目錄的 `tower_agent.py`）：一直「領任務 → 驗 Mini 的簽章 → 做 → 交成果 → 再領」，沒任務就照 Tower 說的秒數等一下再問，Tower 喊停才結束。任務有五類：`test`（跑測試）、`build`（建置）由程式照規則跑；`code`（寫程式）、`review`（審 PR）、`research`（查資料）交給 agent 做。
+- `release.py`：`tower.py publish`／`replies` 的發版與收回覆（原始碼與建置好的靜態網站加密送 Mini 審核與部署）。
 - `report.py`：Claude Code 的 Stop hook，把這台 VM 上 `~/.claude/projects` 的 transcript 新增部分加密後送回（用量統計）。
 
 成果、提問、回報都加密給 Mini 的公鑰，Tower 看不到明文；沒有 key 的請求會被拒絕。
@@ -10,6 +11,10 @@
 ## 報到（最省事）
 
 別人給你「讀 `<Tower 網址>/start` 照做，報到 token 是 `rte_…`」時，照那一頁做：裝好、`tower.py enroll <token> --url <Tower 網址>` 換到這台自己的 key（存在 `~/.roa-tower/key`，0600，7 天、會自己續），再一直 `tower.py run --loop`。token 只能用一次、10 分鐘內有效；用過的 token 再被拿來報到，Tower 會拒絕、撤掉換出的 key 並通報。說明頁的正本是這個 repo 的 `START.md`。
+
+## 只回報用量
+
+別人給你「讀 `<Tower 網址>/report` 照做，回報 token 是 `rte_…`」時，照那一頁做：裝好、`tower.py enroll <token> --url <Tower 網址>` 換到一把只能送對話紀錄的 key（不能領工作、不能讀任何東西），立刻 `report.py send` 送一次，之後由 hook 送新增的部分。可以不做。同一張 token 限時 2 小時、最多 30 台可用，主串可以把同一句轉給它的子 session；每用一次 Mini 都會收到通報。說明頁的正本是這個 repo 的 `REPORT.md`。
 
 ## 給雲端 session 裡的 agent
 
@@ -35,7 +40,7 @@
   curl -fsSL <Tower 網址>/install.sh | sh -s -- <Tower 網址>
   ```
 
-  installer、`tower.py`、`tower_agent.py`、`report.py` 都由 Tower 發（內容和這裡相同，部署 Tower 時打包進去），不從這個 repo 下載，所以這個 repo 被改也不會影響已設好的環境；這裡只放說明和原始碼。installer 依系統用 apt（Linux）或 Homebrew（Mac 裝 `age`、`openssl@3`）補裝，下載 `tower.py`、`tower_agent.py` 到 `~/.roa-tower/`；有 Claude Code 的話再下載 `report.py` 到 `~/.claude/cloud-inbox/`、把 Stop／SessionEnd hook 寫進 `~/.claude/settings.json`（把這台的對話紀錄加密送回統計用量；網址後面加 `--no-report` 就不裝，領工作不受影響，細節見 `START.md`「install.sh 會裝的 hook」）。任何一步失敗都只印訊息、照樣結束碼 0，不會讓 session 開不起來。
+  installer、`tower.py`、`tower_agent.py`、`release.py`、`report.py` 都由 Tower 發（內容和這裡相同，部署 Tower 時打包進去），不從這個 repo 下載，所以這個 repo 被改也不會影響已設好的環境；這裡只放說明和原始碼。installer 依系統用 apt（Linux）或 Homebrew（Mac 裝 `age`、`openssl@3`）補裝，下載 `tower.py`、`tower_agent.py`、`release.py` 到 `~/.roa-tower/`；有 Claude Code 的話再下載 `report.py` 到 `~/.claude/cloud-inbox/`、把 Stop／SessionEnd hook 寫進 `~/.claude/settings.json`（把這台的對話紀錄加密送回統計用量；網址後面加 `--no-report` 就不裝，領工作不受影響，細節見 `START.md`「install.sh 會裝的 hook」）。任何一步失敗都只印訊息、照樣結束碼 0，不會讓 session 開不起來。
 
 沒有 network secret 的服務：key 放環境變數 `TOWER_KEY`、網址放 `TOWER_URL`，下載 `<Tower 網址>/tower.py` 後跑 `python3 tower.py loop`（要 `run`、`done` 就把 `<Tower 網址>/tower_agent.py` 也下載到同一個目錄）。
 

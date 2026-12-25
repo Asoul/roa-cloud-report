@@ -49,6 +49,33 @@ python3 ~/.roa-tower/tower.py run --loop
 - 否則它結束時就**再執行同一個指令**，不用說話、不用總結、不用問人；這樣你只在它結束時動一次，最省 token。說「可以結束」才停；說「key 被撤或過期」就停下，跟人說要一張新的報到 token。被 timeout 切斷也沒關係，背景照做，再執行一次就好。
 - 環境會在閒置時休眠的（例如 Grok 雲端 agent）：有 `/loop` 或排程功能就設成每 10 分鐘跑一次 `python3 ~/.roa-tower/tower.py run --loop`；背景循環被休眠砍掉，下一次會重開。
 
+## 4. 發版（有人說「發版」時）
+
+這台在做的網頁遊戲或網站要上線時，不用 GitHub、Cloudflare 的帳號或 key：送給 Mini，Mini 審過替你存 GitHub、部署 Cloudflare Pages。
+
+> 目前只開測試站：正式的 Tower 送 `publish` 會回 `HTTP 403 type_not_allowed`。遇到就跟人說「發版通道正式站還沒開」，不要改用別的方法（例如連到人的電腦）把檔案傳出去。
+
+1. 先建置好（例如 `npm run build`，產生 `dist/`），commit 或存好原始碼。
+2. 送出：
+
+   ```sh
+   python3 ~/.roa-tower/tower.py publish <專案> <原始碼目錄> --note "<這版改了什麼>"
+   ```
+
+   - `<專案>` 是 Mini 給這個專案的名字（例如打擊抽菸大壞蛋是 `city-tps`），名字不對 Mini 會退回。
+   - 建置目錄不是 `<原始碼目錄>/dist` 就加 `--dist <目錄>`；版本號預設讀 `package.json` 的 `version`，要改用 `--version`。只想先上測試網址加 `--preview`。
+   - 原始碼裡 Mini 不收的（CI 設定 `.github/` 等、git hook、agent 設定 `.claude/` 等、`.gitignore`、`.env` 和金鑰類檔）打包時會自動略過並列出；`package.json` 安裝時自動執行的 scripts、lock 檔非 npmjs 來源網址、建置產物裡的伺服器程式（`_worker.js`、`functions/`）或不是靜態檔的東西會先在這台擋下，改掉再送。
+3. 看結果：
+
+   ```sh
+   python3 ~/.roa-tower/tower.py replies --wait 8
+   ```
+
+   Mini 約每 10 分鐘收一次，審核（gitleaks 掃秘密、另一家 AI 唯讀審 diff）加部署要 10～30 分鐘。先會看到「Mini 收到…審核中」，最後是「已上線」（附 GitHub commit、測試網址、正式網址）或「沒過」（附原因，改好重新 `publish`）。還沒有就隔幾分鐘再跑一次 `replies`，跟人回報網址或原因。
+
+- 送出的東西用 Mini 的公鑰加密，Tower（Cloudflare）只存密文；回覆用這台自己產生的金鑰（`~/.roa-tower/reply.key`）加密、帶 Mini 的簽章，`replies` 驗過才印。`replies` 也會收到 Mini 給這台的其他公告。
+- 網站上線後 Mini 會加上安全標頭（CSP）：只能載入同網站的程式、圖、聲音，不能連到外部網址，遊戲要照這樣寫。
+
 ## 規則
 
 - `test`、`build` 只由 `tower.py` 照它的規則執行；不要改 `tower.py`、不要自己去領或交。

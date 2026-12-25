@@ -1,0 +1,317 @@
+#!/usr/bin/env python3
+"""Roa Tower 的發版（雲端端）：把一個專案的原始碼和建置好的靜態網站加密送給 Mini，Mini 審過才存 GitHub、部署 Cloudflare Pages。
+tower.py 的 publish、replies 指令用這支（install.sh 裝在 ~/.roa-tower/release.py）。只用 Python 標準庫、curl、age、openssl。
+
+  tower.py publish <專案> <目錄> [--dist <建置目錄>] [--version <版本>] [--note <說明>] [--preview]
+      <目錄> 是原始碼（git repo 就照 git ls-files，否則略過 node_modules、dist 等）；建置目錄預設 <目錄>/dist，要先建置好。
+      --preview：只上測試網址，不上正式網址。送出後 Mini 約 10～30 分鐘內處理。
+  tower.py replies [--wait <分鐘>]
+      看 Mini 給這台的回覆（發版結果、公告）：驗 Mini 的簽章、用這台的回覆金鑰解開，印出後從 Tower 刪掉（副本留在 ~/.roa-tower/replies/）。
+      --wait：還沒有新回覆就每 30 秒再看一次，最多等這麼久（最多 8 分鐘，指令工具的 timeout 設 10 分鐘）。
+
+安全：發版包用 Mini 的 age 公鑰加密，Tower（Cloudflare）只存密文。回覆用這台自己產生的 age 金鑰（~/.roa-tower/reply.key，0600）
+加密：公鑰只放在加密的發版包裡給 Mini，Tower 看不到；回覆另有 Mini 的 Ed25519 簽章，驗不過就不採信。
+CHECKS 是 Mini 收件時一樣會跑的規則（mini/publish.py 讀同一份），這裡先擋，省得送出去才被退。
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import io
+import json
+import os
+import re
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+from pathlib import Path
+
+PROJECT_RE = re.compile(r"\A[a-z0-9][a-z0-9-]{0,40}\Z")
+VERSION_RE = re.compile(r"\A[0-9A-Za-z][0-9A-Za-z.+_-]{0,39}\Z")
+RECIPIENT_RE = re.compile(r"\Aage1[0-9a-z]{58,4000}\Z")  # X25519 是 58 字；新版 age 的後量子金鑰更長
+MAX_FILES, MAX_FILE, MAX_TOTAL, MAX_CIPHER = 4000, 16 << 20, 48 << 20, 32 << 20
+SKIP_DIRS = {".git", "node_modules", "dist", "release", "shots", ".wrangler", "__pycache__", ".cache"}
+# 原始碼裡不收的：CI、git hook、agent 設定、部署設定、秘密；mini/ 和 .gitignore 是 Mini 自己維護的
+BLOCK_TOP = {".github", ".gitea", ".forgejo", ".circleci", ".gitlab", ".claude", ".codex", ".gemini", ".agents", ".cursor",
+             ".husky", ".githooks", ".devcontainer", ".vscode", ".idea", ".wrangler", "mini", ".git"}
+BLOCK_NAMES = {".gitlab-ci.yml", ".pre-commit-config.yaml", ".envrc", ".npmrc", ".yarnrc", ".yarnrc.yml", ".gitmodules",
+               ".gitignore", ".gitattributes", "wrangler.toml", "wrangler.json", "wrangler.jsonc", ".mcp.json", "lefthook.yml"}
+BLOCK_SUFFIX = (".pem", ".key", ".p12", ".pfx", ".keystore", ".jks", ".age")
+LIFECYCLE = {"preinstall", "install", "postinstall", "prepare", "preprepare", "postprepare", "prepack", "postpack",
+             "prepublish", "prepublishOnly", "publish", "postpublish", "dependencies"}
+DIST_EXT = {".html", ".js", ".mjs", ".css", ".json", ".map", ".png", ".jpg", ".jpeg", ".webp", ".avif", ".gif", ".svg", ".ico",
+            ".mp3", ".ogg", ".wav", ".m4a", ".aac", ".flac", ".woff", ".woff2", ".ttf", ".otf", ".glb", ".gltf", ".bin", ".txt",
+            ".webmanifest", ".xml"}
+DIST_BLOCK = {"_worker.js", "_routes.json", "_headers", "_redirects", "functions"}  # Pages 會當成伺服器程式或設定
+PART_RE = re.compile(r"\A[^\x00-\x1f\x7f/\\]{1,120}\Z")
+
+
+def excluded(rel: list[str]) -> str | None:
+    """原始碼裡 Mini 不收的路徑（rel 是 source/ 之後的各段）：回原因。雲端送出前略過這些，Mini 收到就整包退回。"""
+    low = [p.lower() for p in rel]
+    name = low[-1]
+    if low[0] in BLOCK_TOP or any(p in BLOCK_TOP - {"mini"} for p in low):
+        return f"不收 {rel[0]}/（CI、hook、agent 或 Mini 自己的設定）"
+    if name in BLOCK_NAMES or name.startswith(".env") or name.endswith(BLOCK_SUFFIX) or name.startswith(("id_rsa", "id_ed25519")):
+        return "不收這種檔（CI、hook、部署設定或可能是秘密）"
+    return None
+
+
+def _bad_lock_urls(doc) -> list[str]:
+    if not isinstance(doc, dict):
+        return ["不是物件"]
+    bad, stack = [], [doc.get("packages"), doc.get("dependencies")]
+    while stack:
+        sec = stack.pop()
+        if not isinstance(sec, dict):
+            continue
+        for pkg in sec.values():
+            if not isinstance(pkg, dict):
+                continue
+            url = pkg.get("resolved")
+            if url is not None and not (isinstance(url, str) and url.startswith("https://registry.npmjs.org/")):
+                bad.append(str(url)[:120])
+            if isinstance(pkg.get("dependencies"), dict):
+                stack.append(pkg["dependencies"])
+    return bad
+
+
+def member_text(tar: tarfile.TarFile, path: str) -> str:
+    """pack() 只放一般檔；拿不到內容（不是一般檔）就當錯，不當成空的放過檢查。"""
+    f = tar.extractfile(path)
+    if f is None:
+        raise ValueError(f"{path} 不是一般檔")
+    return f.read().decode()
+
+
+def problems(entries: list[tuple[str, int]], read) -> list[str]:
+    """entries：(source/… 或 dist/… 的路徑, 大小)；read(path) 回內容（只讀 package.json、lock 檔）。回傳擋下的原因，空的就是過。"""
+    out, total, names, dirs = [], 0, set(), set()
+    if len(entries) > MAX_FILES:
+        out.append(f"檔案 {len(entries)} 個，超過 {MAX_FILES}")
+    for path, size in entries:
+        parts = path.split("/")
+        total += size
+        if len(parts) < 2 or parts[0] not in ("source", "dist") or len(parts) > 30 or not all(
+                PART_RE.match(p) and p not in (".", "..") and p == p.strip() for p in parts):
+            out.append(f"{path}：路徑不合法")
+            continue
+        key, parents = path.lower(), {"/".join(parts[:i]).lower() for i in range(1, len(parts))}
+        if key in names or key in dirs or parents & names:
+            out.append(f"{path}：大小寫重複或檔名和目錄衝突")
+        names.add(key)
+        dirs |= parents
+        rel, name, name_low = parts[1:], parts[-1], parts[-1].lower()
+        if size < 0 or size > MAX_FILE:
+            out.append(f"{path}：{size} bytes，單檔上限 {MAX_FILE}")
+            continue
+        if parts[0] == "source":
+            if why := excluded(rel):
+                out.append(f"{path}：{why}")
+            elif name_low in ("package.json", "package-lock.json", "npm-shrinkwrap.json"):
+                try:
+                    doc = json.loads(read(path))
+                except (ValueError, OSError):
+                    out.append(f"{path}：不是合法的 JSON")
+                    continue
+                if name_low == "package.json":
+                    scripts = doc.get("scripts") if isinstance(doc, dict) else None
+                    if not isinstance(doc, dict) or (scripts is not None and not isinstance(scripts, dict)):
+                        out.append(f"{path}：不是合法的 JSON")
+                        continue
+                    if bad := sorted(set(scripts or {}) & LIFECYCLE):
+                        out.append(f"{path}：不收安裝時自動執行的 scripts（{', '.join(bad)}）")
+                elif bad := _bad_lock_urls(doc):
+                    out.append(f"{path}：只收 registry.npmjs.org 的套件來源（{', '.join(bad[:5])}）")
+        else:
+            if rel[0].lower() in DIST_BLOCK or name_low in DIST_BLOCK:
+                out.append(f"{path}：建置產物不收 {name}（Pages 會當成伺服器程式或站台設定，Mini 自己加 _headers）")
+            elif Path(name).suffix.lower() not in DIST_EXT:
+                out.append(f"{path}：建置產物只收靜態檔（{Path(name).suffix or '沒有副檔名'} 不在白名單）")
+    if total > MAX_TOTAL:
+        out.append(f"總共 {total} bytes，上限 {MAX_TOTAL}")
+    if not any(p == "dist/index.html" for p, _ in entries):
+        out.append("建置產物沒有 index.html（先建置，或用 --dist 指定建置目錄）")
+    if not any(p.startswith("source/") for p, _ in entries):
+        out.append("沒有原始碼")
+    return out
+
+
+def source_files(root: Path, dist: Path) -> list[Path]:
+    """git repo 照 git ls-files（含沒追蹤、沒被 .gitignore 的）；不是 git repo 就走目錄、略過 SKIP_DIRS。"""
+    try:
+        listed = subprocess.run(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"], cwd=root, check=True,
+                                capture_output=True, timeout=60).stdout.decode().split("\0")
+        files = [root / p for p in listed if p]
+    except (OSError, subprocess.SubprocessError):
+        files = []
+        for d, dirs, names in os.walk(root):
+            dirs[:] = [x for x in dirs if x not in SKIP_DIRS]
+            files += [Path(d, f) for f in names]
+    return sorted(p for p in files if (p.is_symlink() or p.is_file()) and dist not in p.parents and p.name != ".DS_Store")
+
+
+def pack(root: Path, dist: Path) -> tuple[bytes, list[tuple[str, int]]]:
+    members, skipped = [], []
+    for p in source_files(root, dist):
+        rel = p.relative_to(root).as_posix()
+        (skipped if excluded(rel.split("/")) else members).append((f"source/{rel}", p))
+    if skipped:
+        print(f"tower: 略過 {len(skipped)} 個 Mini 不收的檔（CI、hook、agent 設定、.gitignore、秘密類）：" +
+              "、".join(n[len("source/"):] for n, _ in skipped[:15]) + ("…" if len(skipped) > 15 else ""))
+    members += [(f"dist/{p.relative_to(dist).as_posix()}", p) for p in sorted(dist.rglob("*"))
+                if (p.is_symlink() or p.is_file()) and p.name != ".DS_Store"]
+    if links := [str(p) for _, p in members if p.is_symlink()]:
+        raise SystemExit(f"tower: 不收符號連結：{', '.join(links[:5])}")
+    raw = io.BytesIO()
+    with tarfile.open(fileobj=raw, mode="w", format=tarfile.PAX_FORMAT) as tar:
+        for name, path in members:
+            data = path.read_bytes()
+            info = tarfile.TarInfo(name)
+            info.size, info.mode, info.mtime = len(data), 0o644, 0
+            tar.addfile(info, io.BytesIO(data))
+    return raw.getvalue(), [(name, path.stat().st_size) for name, path in members]
+
+
+def reply_recipient(tower) -> str:
+    key = tower.HOME / "reply.key"
+    if not key.exists():
+        tower.HOME.mkdir(parents=True, exist_ok=True)
+        made = subprocess.run(["age-keygen"], capture_output=True, text=True, timeout=30)
+        if made.returncode:
+            raise SystemExit("tower: age-keygen 失敗：" + made.stderr[:200])
+        tower.write_private(key, made.stdout)
+    done = subprocess.run(["age-keygen", "-y", str(key)], capture_output=True, text=True, timeout=30)
+    recipient = done.stdout.strip()
+    if done.returncode or not RECIPIENT_RE.match(recipient):
+        raise SystemExit("tower: 讀不出回覆金鑰的公鑰（~/.roa-tower/reply.key）")
+    return recipient
+
+
+def publish(tower, args: list[str]) -> int:
+    opts = {"--dist": None, "--version": None, "--note": ""}
+    preview, pos, i = False, [], 0
+    while i < len(args):
+        if args[i] in opts and i + 1 < len(args):
+            opts[args[i]], i = args[i + 1], i + 2
+        elif args[i] == "--preview":
+            preview, i = True, i + 1
+        else:
+            pos, i = [*pos, args[i]], i + 1
+    if len(pos) != 2 or not PROJECT_RE.match(pos[0]):
+        print(__doc__, file=sys.stderr)
+        return 2
+    if code := tower.prereqs():
+        return code
+    project, root = pos[0], Path(pos[1]).resolve()
+    dist = Path(opts["--dist"]).resolve() if opts["--dist"] else root / "dist"
+    if not root.is_dir() or not dist.is_dir():
+        print(f"tower: 找不到 {root} 或建置目錄 {dist}（先建置）", file=sys.stderr)
+        return 2
+    version = opts["--version"]
+    if not version and (root / "package.json").exists():
+        version = str(json.loads((root / "package.json").read_text()).get("version") or "")
+    if not version or not VERSION_RE.match(version):
+        print("tower: 要版本號（--version，或 package.json 的 version）", file=sys.stderr)
+        return 2
+    payload, entries = pack(root, dist)
+    with tarfile.open(fileobj=io.BytesIO(payload)) as tar:
+        found = problems(entries, lambda p: member_text(tar, p))
+    if found:
+        print("tower: 這些 Mini 不會收，先改掉再發：\n- " + "\n- ".join(found[:30]), file=sys.stderr)
+        return 1
+    header = {"kind": "release", "project": project, "version": version, "deploy": "preview" if preview else "production",
+              "note": opts["--note"][:2000], "host": tower.host_id(), "reply_to": reply_recipient(tower), "files": len(entries),
+              "sent_at": tower.now().isoformat(timespec="seconds"), "log_sha256": hashlib.sha256(payload).hexdigest()}
+    sealed = tower.seal(header, payload)
+    if len(sealed) > MAX_CIPHER:
+        print(f"tower: 加密後 {len(sealed)} bytes，超過 Tower 單包上限 {MAX_CIPHER}", file=sys.stderr)
+        return 1
+    code, text = tower.call("POST", "/v1/upload/release", sealed, timeout=600)
+    if code != 201:
+        print(f"tower: 送不出去 HTTP {code} {text[:300]!r}", file=sys.stderr)
+        return 1
+    blob = json.loads(text)["id"]
+    tower.log(f"發版送出 {project} {version}（{len(entries)} 個檔，{len(sealed)} bytes）：{blob}")
+    print(f"tower: 已加密送出 {project} {version}（{len(entries)} 個檔，{len(sealed)} bytes），編號 {blob}。")
+    print(f"下一步：Mini 約 10～30 分鐘內審核、存 GitHub、部署；執行 `{sys.executable} {Path(tower.__file__).resolve()} replies --wait 8`"
+          " 看結果（沒有就再跑一次，收到「已上線」或「沒過」為止）。")
+    return 0
+
+
+def verify_sig(tower, message: bytes, sig: bytes) -> bool:
+    with tempfile.TemporaryDirectory(dir=tower.HOME) as tmp:
+        Path(tmp, "key.pem").write_text(tower.MINI_SIGNING_KEY)
+        Path(tmp, "msg").write_bytes(message)
+        Path(tmp, "sig").write_bytes(sig)
+        done = subprocess.run([tower.OPENSSL, "pkeyutl", "-verify", "-pubin", "-inkey", "key.pem", "-rawin", "-in", "msg", "-sigfile", "sig"],
+                              cwd=tmp, capture_output=True, timeout=30)
+    return done.returncode == 0
+
+
+def open_notice(tower, path: Path) -> dict:
+    """解開、驗簽一則回覆；不對丟 ValueError。"""
+    done = subprocess.run(["age", "-d", "-i", str(tower.HOME / "reply.key"), str(path)], capture_output=True, timeout=60)
+    if done.returncode:
+        raise ValueError("解不開（不是給這台的）")
+    data = json.loads(done.stdout)
+    notice, sig = data["notice"], base64.b64decode(data["sig"], validate=True)
+    if not isinstance(notice, dict) or not verify_sig(tower, tower.canonical(notice), sig):
+        raise ValueError("Mini 的簽章不對，不採信")
+    if notice.get("to") != tower.host_id():
+        raise ValueError("收件的不是這台")
+    return notice
+
+
+def show(notice: dict) -> str:
+    lines = [f"[{notice.get('at')}] {notice.get('title') or notice.get('kind')}"]
+    lines += [str(notice["text"])] if notice.get("text") else []
+    lines += [f"- {r}" for r in notice.get("reasons") or []]
+    lines += [f"{k}：{v}" for k, v in (notice.get("links") or {}).items()]
+    return "\n".join(lines)
+
+
+def replies(tower, args: list[str]) -> int:
+    wait = min(float(args[args.index("--wait") + 1]), 8) * 60 if "--wait" in args else 0
+    if code := tower.prereqs():
+        return code
+    if not (tower.HOME / "reply.key").exists():
+        print("tower: 這台還沒發過版，沒有回覆金鑰，也就沒有回覆。")
+        return 0
+    deadline, got = time.monotonic() + wait, 0
+    keep = tower.HOME / "replies"
+    while True:
+        code, reply = tower.call_json("GET", f"/v1/notices?host={tower.host_id()}")
+        if code != 200:
+            print(f"tower: 讀不到回覆 HTTP {code} {reply}", file=sys.stderr)
+            return 1
+        for item in reply.get("items") or []:
+            with tempfile.TemporaryDirectory(dir=tower.HOME) as tmp:
+                path = Path(tmp, "notice.age")
+                code, _ = tower.call("GET", "/v1/notices/" + item["id"], out=path)
+                if code != 200:
+                    print(f"tower: 下載回覆失敗 HTTP {code}，保留等下次重試", file=sys.stderr)
+                    continue
+                try:
+                    notice = open_notice(tower, path)
+                except (ValueError, KeyError, TypeError) as e:
+                    print(f"tower: 略過一則回覆（{e}）")
+                    notice = None
+            if notice:
+                keep.mkdir(parents=True, exist_ok=True)
+                (keep / (item["id"].rsplit("/", 1)[-1] + ".json")).write_text(json.dumps(notice, ensure_ascii=False, indent=1))
+                print(show(notice), end="\n\n")
+                got += 1
+            tower.call("DELETE", "/v1/notices/" + item["id"])
+        if got or time.monotonic() >= deadline:
+            break
+        time.sleep(30)
+    if not got:
+        print("tower: 還沒有新回覆（Mini 約每 10 分鐘收一次；之後再跑一次 replies）。")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit("用 tower.py publish／replies 呼叫這支")

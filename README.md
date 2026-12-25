@@ -33,7 +33,7 @@
   curl -fsSL <Tower 網址>/install.sh | sh -s -- <Tower 網址>
   ```
 
-  installer、`tower.py`、`report.py` 都由 Tower 發（內容和這裡相同，部署 Tower 時打包進去），不從這個 repo 下載，所以這個 repo 被改也不會影響已設好的環境；這裡只放說明和原始碼。installer 依系統用 apt（Linux）或 Homebrew（Mac 裝 `age`、`openssl@3`）補裝，下載 `tower.py` 到 `~/.roa-tower/`；有 Claude Code 的話再下載 `report.py` 到 `~/.claude/cloud-inbox/`、把 Stop／SessionEnd hook 寫進 `~/.claude/settings.json`。任何一步失敗都只印訊息、照樣結束碼 0，不會讓 session 開不起來。
+  installer、`tower.py`、`report.py` 都由 Tower 發（內容和這裡相同，部署 Tower 時打包進去），不從這個 repo 下載，所以這個 repo 被改也不會影響已設好的環境；這裡只放說明和原始碼。installer 依系統用 apt（Linux）或 Homebrew（Mac 裝 `age`、`openssl@3`）補裝，下載 `tower.py` 到 `~/.roa-tower/`；有 Claude Code 的話再下載 `report.py` 到 `~/.claude/cloud-inbox/`、把 Stop／SessionEnd hook 寫進 `~/.claude/settings.json`（把這台的對話紀錄加密送回統計用量；網址後面加 `--no-report` 就不裝，領工作不受影響，細節見 `START.md`「install.sh 會裝的 hook」）。任何一步失敗都只印訊息、照樣結束碼 0，不會讓 session 開不起來。
 
 沒有 network secret 的服務：key 放環境變數 `TOWER_KEY`、網址放 `TOWER_URL`，下載 `<Tower 網址>/tower.py` 後跑 `python3 tower.py loop`。
 

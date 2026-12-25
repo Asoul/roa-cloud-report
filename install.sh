@@ -1,11 +1,12 @@
 #!/bin/sh
 # 在雲端環境裝 Roa Tower 的程式：Setup script 貼一行（installer、report.py、tower.py 都由 Tower Worker 發，不從 GitHub 拿）
-#   curl -fsSL <Tower 網址>/install.sh | sh -s -- <Tower 網址>
+#   curl -fsSL <Tower 網址>/install.sh | sh -s -- <Tower 網址> [--no-report]
 # 裝 age、openssl（Linux 用 apt、Mac 用 Homebrew 的 openssl@3，缺才裝）；下載 tower.py 到 ~/.roa-tower/（領任務的循環）；有 Claude Code 時再下載 report.py 到
-# ~/.claude/cloud-inbox/、把 Stop／SessionEnd hook 寫進 ~/.claude/settings.json（回報用量）。兩處都記下網址。
+# ~/.claude/cloud-inbox/、把 Stop／SessionEnd hook 寫進 ~/.claude/settings.json（回報用量；--no-report 不裝）。兩處都記下網址。
 # 任何一步失敗都只印出來、照樣結束碼 0：setup script 失敗會讓 session 開不起來，回報和派工不能拖垮工作。
 set -u
 URL="${1:-}"
+NO_REPORT="${2:-}"
 BASE="${CLOUD_INBOX_BASE:-$URL}"
 DIR="$HOME/.claude/cloud-inbox"
 TOWER="$HOME/.roa-tower"
@@ -39,6 +40,7 @@ main() {
   fetch tower.py "$TOWER/tower.py" || return 1
   printf '%s\n' "$URL" > "$TOWER/url"
   echo "roa-tower: tower.py 裝好了（$TOWER/tower.py）"
+  [ "$NO_REPORT" != --no-report ] || { echo "roa-tower: 照 --no-report 不裝回報用量的 hook"; return 0; }
   [ -d "$HOME/.claude" ] || command -v claude >/dev/null 2>&1 || return 0
   mkdir -p "$DIR" && chmod 700 "$DIR" || return 1
   fetch report.py "$DIR/report.py" || return 1

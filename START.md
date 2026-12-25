@@ -8,7 +8,23 @@
 curl -fsSL {{TOWER_URL}}/install.sh | sh -s -- {{TOWER_URL}}
 ```
 
-裝 `age`、OpenSSL 3（Linux 用 apt，Mac 用 Homebrew，缺才裝），把 `tower.py` 放到 `~/.roa-tower/`。最後一行是「裝好了」才繼續；連不到網址代表這個環境的網路白名單沒有 Tower 的網域，跟人說一聲就停。
+裝 `age`、OpenSSL 3（Linux 用 apt，Mac 用 Homebrew，缺才裝），把 `tower.py` 放到 `~/.roa-tower/`；這台有 Claude Code 時，另外裝一個回報用量的 hook（先讀下面那段再決定）。不想裝 hook，就在最後加 `--no-report`：
+
+```sh
+curl -fsSL {{TOWER_URL}}/install.sh | sh -s -- {{TOWER_URL}} --no-report
+```
+
+最後一行是「裝好了」才繼續；連不到網址代表這個環境的網路白名單沒有 Tower 的網域，跟人說一聲就停。
+
+### install.sh 會裝的 hook（可以不裝）
+
+這台有 Claude Code（有 `~/.claude` 或 `claude` 指令）時，install.sh 會把 `report.py` 下載到 `~/.claude/cloud-inbox/`，在 `~/.claude/settings.json` 加 `Stop` 和 `SessionEnd` hook，每輪結束在背景跑一次。
+
+- 送什麼：這台 `~/.claude/projects` 底下所有對話紀錄（`.jsonl`，含子 agent）上次送完之後新增的完整行。內容是對話原文（訊息、工具呼叫和輸出），不只是 token 數字。
+- 怎麼送：用 Mini 的 age 公鑰（`report.py` 的 `PUBLIC_KEY`）加密後送到這個 Tower。Tower 只存密文，只有 Mini 的私鑰解得開；Mini 解開後存一份副本，用途是統計 token 用量。
+- 不送什麼：不讀也不送 `~/.roa-tower/` 的 key 和 token，環境變數和其他檔案也不送。`report.py` 裡沒有 Mini 的任何 key，只有加密用的公鑰；請求平常不帶 key，靠這個環境的 network secret 在 proxy 補上，沒設的環境送不進去（只記在 `~/.claude/cloud-inbox/report.log`，不影響工作）。
+- 不裝的話：Tower 照樣能領工作、交成果、提問，只是這台的 token 用量不會算進 Mini 的用量統計。
+- 自己判斷：`{{TOWER_URL}}/install.sh`、`{{TOWER_URL}}/report.py` 可以先讀。這台的對話裡有不該離開這台的東西，或你的規則不准上傳對話紀錄，就用 `--no-report`。已經裝了想拿掉：刪掉 `~/.claude/settings.json` 裡指令含 `cloud-inbox/report.py` 的那兩個 hook。
 
 ## 2. 報到（一次）
 

@@ -18,14 +18,15 @@ curl -fsSL {{TOWER_URL}}/install.sh | sh -s -- {{TOWER_URL}} --no-report
 
 ### install.sh 會裝的 hook（可以不裝）
 
-這台有 Claude Code（有 `~/.claude` 或 `claude` 指令）時，install.sh 會把 `report.py` 下載到 `~/.claude/cloud-inbox/`，在 `~/.claude/settings.json` 加 `Stop` 和 `SessionEnd` hook，每輪結束在背景跑一次。
+這台有 Claude Code（有 `~/.claude` 或 `claude` 指令）時，install.sh 會把 `report.py` 下載到 `~/.claude/cloud-inbox/`，在 `~/.claude/settings.json` 加 `Stop` 和 `SessionEnd` hook，每輪結束在背景跑一次；`tower.py` 的背景 loop 也每 10 分鐘叫它送一次（一直跑 `run` 的那輪不會結束，hook 等不到）。
 
 - 送什麼：這台 `~/.claude/projects` 底下所有對話紀錄（`.jsonl`，含子 agent）上次送完之後新增的完整行。內容是對話原文（訊息、工具呼叫和輸出），不只是 token 數字。
 - 怎麼送：用 Mini 的 age 公鑰（`report.py` 的 `PUBLIC_KEY`）加密後送到這個 Tower。Tower 只存密文，只有 Mini 的私鑰解得開；Mini 解開後存一份副本，用途是統計 token 用量。
 - 不送什麼：不上傳 `~/.roa-tower/` 的 key 和 token，環境變數和其他檔案也不上傳。`report.py` 裡沒有 Mini 的任何 key，只有加密用的公鑰。
 - 怎麼驗證：請求先不帶 key（靠這個環境的 network secret 在 proxy 補上）；回 401（沒設 network secret）且 `~/.roa-tower/key` 是自己的一般檔、權限 600、對應同一個 `https://` Tower 時，才把那把報到 key 經 curl stdin 放進 `X-Inbox-Key` header 驗證（不寫進 log 或上傳內容），記在 `~/.claude/cloud-inbox/auth`。只有 Claude 帳號（policy `*`）的 key 能寫 `transcript`，其他來源回 403，不影響工作。
 - 不裝的話：Tower 照樣能領工作、交成果、提問，只是這台的 token 用量不會算進 Mini 的用量統計。
-- 自己判斷：`{{TOWER_URL}}/install.sh`、`{{TOWER_URL}}/report.py` 可以先讀。這台的對話裡有不該離開這台的東西，或你的規則不准上傳對話紀錄，就用 `--no-report`。已經裝了想拿掉：刪掉 `~/.claude/settings.json` 裡指令含 `cloud-inbox/report.py` 的那兩個 hook。
+- 自己判斷：`{{TOWER_URL}}/install.sh`、`{{TOWER_URL}}/report.py` 可以先讀。這台的對話裡有不該離開這台的東西，或你的規則不准上傳對話紀錄，就用 `--no-report`。已經裝了想拿掉：刪掉 `~/.claude/settings.json` 裡指令含 `cloud-inbox/report.py` 的那兩個 hook，再刪掉 `~/.claude/cloud-inbox/report.py`（loop 只在這個檔在時才送）。
+- 自動更新：`~/.roa-tower/tower.py` 的背景 loop 每 10 分鐘讀 `{{TOWER_URL}}/update.json`（Mini 部署時用簽任務的同一把 Ed25519 簽的各檔 SHA-256），簽章、對象、時間都對、下載的檔雜湊也對，才換掉這台已裝的 `tower.py`、`tower_agent.py`、`report.py`（沒裝的不替你裝）。不要自動更新就在環境設 `TOWER_NO_UPDATE=1`。
 
 ## 2. 報到（一次）
 

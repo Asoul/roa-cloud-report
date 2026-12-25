@@ -22,6 +22,11 @@ Runtime Secret）、~/.roa-tower/key（enroll 換來的，0600）；都沒有就
 key 只經 curl 的 stdin 設定檔送，不進 argv、log，也不傳給任務。報到的 key 剩不到兩天會自己續（POST /v1/keys/renew）；
 被撤或過期（401）就停下，說要重新報到。狀態與 log 在 TOWER_HOME（預設 ~/.roa-tower）。
 
+自我更新與回報（只限 install.sh 裝在 ~/.roa-tower 的這份；TOWER_NO_UPDATE=1 只關自動更新，不關回報；程式在 tower_agent.py 的 Chores）：
+loop 開始時和之後每 TOWER_CHORE_SECONDS 秒（預設 600），讀 Tower 的 /update.json（Mini 部署時用簽任務的同一把 Ed25519 簽的各檔 SHA-256），
+驗簽、對象、簽發時間不倒退，再下載比雜湊，全對才換 tower.py、tower_agent.py、report.py（這台有裝的才換），tower.py 換了就在兩張任務之間重開；
+接著叫 report.py send 送對話紀錄的增量，不必等 Claude Code 的 Stop hook（長時間跑 run 的那輪不會結束）。run 看到背景 loop 是舊版、手上沒任務時重開它。
+
 macOS：這台是 Mac 就只領 macos 平台的任務（Worker 也照 key 篩）。body 的 sim 為 true 時開一台一次性的 iPhone 模擬器
 （SIM_UDID，跑完刪掉），body 的 xcodebuild 有 scheme 時自己組 `xcodebuild test`；跑完把 .xcresult 的摘要（xcresulttool）放進成果。
 
@@ -43,6 +48,7 @@ import secrets
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tarfile
@@ -63,6 +69,8 @@ AGENT_KINDS = ("code", "review", "research")  # 要 agent 動腦：run 領到就
 KINDS = LOOP_KINDS + AGENT_KINDS
 ME = Path(__file__).resolve()
 MAX_PAYLOAD = 30 * 1024 * 1024  # 成果一包最大 32 MiB（Tower 的 MAX_BYTES），留給 header 和加密
+MAX_BUILD_CONTENT = 128 * 1024 * 1024
+MAX_BUILD_FILES = 4096
 PLATFORM = os.environ.get("TOWER_PLATFORM") or ("macos" if sys.platform == "darwin" else "linux")  # 測試用 TOWER_PLATFORM 換
 SIM_DEVICE = "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro"  # 同 Mini（omni Spec/ios-apps.md「模擬器」）
 HOME = Path(os.environ.get("TOWER_HOME") or Path.home() / ".roa-tower")
@@ -174,6 +182,19 @@ def call_json(method: str, path: str, payload: dict | None = None, lease: str | 
 # ---------------------------------------------------------------- 驗任務
 
 
+def signed_by_mini(message: bytes, sig: bytes) -> bool:
+    """MINI_SIGNING_KEY 對 message 的 Ed25519 簽章對不對；本機 openssl 壞了丟 OSError（不能當成簽章不對）。"""
+    with tempfile.TemporaryDirectory(dir=HOME) as tmp:
+        Path(tmp, "key.pem").write_text(MINI_SIGNING_KEY)
+        Path(tmp, "msg").write_bytes(message)
+        Path(tmp, "sig").write_bytes(sig)
+        done = subprocess.run([OPENSSL, "pkeyutl", "-verify", "-pubin", "-inkey", "key.pem", "-rawin", "-in", "msg", "-sigfile", "sig"],
+                              cwd=tmp, capture_output=True, timeout=30)
+    if done.returncode and b"Signature Verification Failure" not in done.stdout:
+        raise OSError("openssl 無法驗簽（需 OpenSSL 3+）：" + done.stderr.decode(errors="replace")[:200])
+    return not done.returncode
+
+
 def verify(task_id: str, envelope: str, account: str, kinds: tuple = KINDS) -> tuple[dict, dict]:
     """回傳 (head, body)；不對丟 Rejected。"""
     try:
@@ -183,16 +204,8 @@ def verify(task_id: str, envelope: str, account: str, kinds: tuple = KINDS) -> t
         raise Rejected(f"envelope 格式不對：{e}") from e
     if not isinstance(head, dict) or not isinstance(body, dict):
         raise Rejected("envelope 格式不對")
-    with tempfile.TemporaryDirectory(dir=HOME) as tmp:
-        Path(tmp, "key.pem").write_text(MINI_SIGNING_KEY)
-        Path(tmp, "msg").write_bytes(canonical(head))
-        Path(tmp, "sig").write_bytes(sig)
-        done = subprocess.run([OPENSSL, "pkeyutl", "-verify", "-pubin", "-inkey", "key.pem", "-rawin", "-in", "msg", "-sigfile", "sig"],
-                              cwd=tmp, capture_output=True, timeout=30)
-    if done.returncode:
-        if b"Signature Verification Failure" in done.stdout:
-            raise Rejected("簽章不對（不是 Mini 簽的，或內容被改過）")
-        raise OSError("openssl 無法驗簽（需 OpenSSL 3+）：" + done.stderr.decode(errors="replace")[:200])
+    if not signed_by_mini(canonical(head), sig):
+        raise Rejected("簽章不對（不是 Mini 簽的，或內容被改過）")
     try:
         expires = datetime.fromisoformat(head["expires"])
         issued = datetime.fromisoformat(head["issued"])
@@ -226,9 +239,19 @@ def seen() -> dict:
 
 def remember(nonce: str) -> None:
     """做完（交了成果或拒收）才記：做到一半 VM 重開、重領同一張還能做。"""
-    keep = {k: v for k, v in seen().items() if v > time.time() - 60 * 86400}
-    keep[nonce] = time.time()
-    SEEN.write_text(json.dumps(keep))
+    with SEEN.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        stamp = time.time()
+        keep = {key: value for key, value in seen().items() if value > stamp - 60 * 86400}
+        keep[nonce] = stamp
+        with tempfile.NamedTemporaryFile(mode="w", dir=SEEN.parent, delete=False) as out:
+            temporary = Path(out.name)
+            try:
+                json.dump(keep, out)
+                out.flush()
+                os.replace(temporary, SEEN)
+            finally:
+                temporary.unlink(missing_ok=True)
 
 
 # ---------------------------------------------------------------- 做 test
@@ -392,17 +415,22 @@ def run_ci_test(task_id: str, lease: str, body: dict, attempt: int, lease_second
             raise Unauthorized("跑的時候 key 被撤或過期")
         if beat.lost:
             raise LeaseLost(f"跑的時候租約沒了（{beat.lost}）")
-        data = out_log.read_bytes()
-        tail = data[-LOG_CAP:]
+        with out_log.open("rb") as stream:
+            log_bytes = stream.seek(0, os.SEEK_END)
+            stream.seek(max(0, log_bytes - LOG_CAP))
+            tail = stream.read(LOG_CAP)
         extra: dict = {}
         if artifacts is not None:
-            tail, extra = pack_artifacts(repo_dir, artifacts, tail) if status == "passed" else (tail, {"artifacts": []})
-            status = "too_large" if len(tail) > MAX_PAYLOAD else status
-            tail = data[-LOG_CAP:] if status == "too_large" else tail
+            extra = {"artifacts": []}
+            if status == "passed":
+                try:
+                    tail, extra = pack_artifacts(repo_dir, artifacts, tail)
+                except ArtifactLimit:
+                    status = "too_large"
         header = {"task": task_id, "repo": body["repo"], "sha": body.get("sha"), "status": status, "exit_code": code,
                   "seconds": round(time.monotonic() - began, 1), "toolchain": toolchain(xenv), "host": host_id(),
-                  "attempt": attempt, "log_bytes": len(data), "log_sha256": hashlib.sha256(tail).hexdigest(),
-                  "truncated": len(data) > LOG_CAP, "finished_at": now().isoformat(timespec="seconds"), "platform": PLATFORM, **extra}
+                  "attempt": attempt, "log_bytes": log_bytes, "log_sha256": hashlib.sha256(tail).hexdigest(),
+                  "truncated": log_bytes > LOG_CAP, "finished_at": now().isoformat(timespec="seconds"), "platform": PLATFORM, **extra}
         if PLATFORM == "macos":
             header["xcresult"] = xcresults(work, began, **({"extra_env": xenv} if xenv else {}))
         return {"header": header, "log": tail, "stop": beat.stop}
@@ -504,21 +532,41 @@ def safe_glob(pattern) -> bool:
     return isinstance(pattern, str) and 0 < len(pattern) < 200 and not pattern.startswith("/") and ".." not in Path(pattern).parts
 
 
+class ArtifactLimit(Exception):
+    """建置產物超過封存預算。"""
+
+
 def pack_artifacts(repo_dir: Path, patterns: list, log_tail: bytes) -> tuple[bytes, dict]:
     """build 的產物（照 glob，只收 repo 裡的一般檔案）和 log 打成 tar.gz；header 列每個產物的路徑、大小、SHA-256。"""
     root, listed, out = repo_dir.resolve(), {}, io.BytesIO()
     for pattern in patterns:
-        for path in sorted(repo_dir.glob(pattern)):
+        for path in repo_dir.glob(pattern):
             real = path.resolve()
             if path.is_file() and not path.is_symlink() and real.is_relative_to(root):
                 listed[real.relative_to(root).as_posix()] = real
+                if len(listed) > MAX_BUILD_FILES:
+                    raise ArtifactLimit("建置產物檔案數超過上限")
+    remaining = MAX_BUILD_CONTENT - len(log_tail)
+    items = []
     with tarfile.open(fileobj=out, mode="w:gz") as tar:
         info = tarfile.TarInfo("build.log")
         info.size = len(log_tail)
         tar.addfile(info, io.BytesIO(log_tail))
-        for rel, real in listed.items():
-            tar.add(real, arcname=f"artifacts/{rel}", recursive=False)
-    items = [{"path": rel, "bytes": real.stat().st_size, "sha256": hashlib.sha256(real.read_bytes()).hexdigest()} for rel, real in listed.items()]
+        for rel, real in sorted(listed.items()):
+            with os.fdopen(os.open(real, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+                attrs = os.fstat(stream.fileno())
+                if not stat.S_ISREG(attrs.st_mode) or attrs.st_size > remaining:
+                    raise ArtifactLimit("建置產物超過上限或不是一般檔案")
+                data = stream.read(attrs.st_size)
+            remaining -= len(data)
+            info = tarfile.TarInfo(f"artifacts/{rel}")
+            info.size, info.mode = len(data), stat.S_IMODE(attrs.st_mode) & 0o777
+            tar.addfile(info, io.BytesIO(data))
+            items.append({"path": rel, "bytes": info.size, "sha256": hashlib.sha256(data).hexdigest()})
+            if out.tell() > MAX_PAYLOAD:
+                raise ArtifactLimit("建置產物封存超過上限")
+    if out.tell() > MAX_PAYLOAD:
+        raise ArtifactLimit("建置產物封存超過上限")
     return out.getvalue(), {"artifacts": items}
 
 
@@ -638,6 +686,10 @@ def prereqs() -> int:
     return 0
 
 
+def code_hash() -> str:
+    return hashlib.sha256(ME.read_bytes()).hexdigest()
+
+
 def loop(single: bool = False) -> int:
     if code := prereqs():
         return code
@@ -655,10 +707,16 @@ def loop(single: bool = False) -> int:
     except BlockingIOError:
         print("tower: 這台已經有一個 loop 在跑")
         return 0
-    write_status(state="idle", loop=True, stopped=False, url=URL, pid=os.getpid())
+    write_status(state="idle", loop=True, stopped=False, url=URL, pid=os.getpid(), code=code_hash())
     log("loop 開始")
+    # tower_agent.py 的背景執行緒（Chores：自我更新、送對話紀錄）把程式換成新版時設 restart；只下載 tower.py 來跑 loop 的沒有那支
+    restart = agent().start_chores() if not single and (ME.parent / "tower_agent.py").exists() else threading.Event()
     failures = 0
     while True:
+        if restart.is_set():  # 在兩張之間重開成新版（鎖的 fd 不會傳下去，新的程序自己再拿）
+            log("換成新版，重開 loop")
+            lock.close()
+            os.execv(sys.executable, [sys.executable, str(ME), "loop"])
         try:
             got = once()
             failures = 0
@@ -680,40 +738,19 @@ def loop(single: bool = False) -> int:
             return 0
         if got["wait"]:
             write_status(state="waiting" if failures == 0 else "error", next_ask=(now() + timedelta(seconds=got["wait"])).isoformat(timespec="seconds"))
-            time.sleep(got["wait"])
+            restart.wait(got["wait"])
 
 
 # ---------------------------------------------------------------- agent 任務（code、review、research）
 
 
 def agent():
-    """code、review、research 的流程在同目錄的 tower_agent.py（install.sh 一起裝），它用這個模組（T）的 HTTP、驗簽、快照、交件。"""
+    """code、review、research 的流程、開背景 loop、loop 的自我更新與回報在同目錄的 tower_agent.py（install.sh 一起裝），它用這個模組（T）的 HTTP、驗簽、快照、交件。"""
     if str(ME.parent) not in sys.path:
         sys.path.insert(0, str(ME.parent))
     import tower_agent
     tower_agent.T = sys.modules[__name__]
     return tower_agent
-
-
-def ensure_loop(quiet: bool = False) -> bool:
-    """背景 loop 沒在跑就開一個（新 session，agent 的指令被砍也不會跟著死）。啟動就失敗回 False。"""
-    HOME.mkdir(parents=True, exist_ok=True)
-    lock, proc = (HOME / "loop.lock").open("a"), None
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        fcntl.flock(lock, fcntl.LOCK_UN)
-        with (HOME / "loop.out").open("a") as out:
-            proc = subprocess.Popen([sys.executable, str(ME), "loop"], stdin=subprocess.DEVNULL, stdout=out, stderr=out, start_new_session=True)
-        quiet or print("tower: 背景 loop 開起來了")
-        time.sleep(3)
-    except BlockingIOError:
-        quiet or print("tower: 背景 loop 在跑")
-    finally:
-        lock.close()
-    if proc is not None and proc.poll() not in (None, 0, 3):  # 0 是喊停或別的 loop 搶鎖、3 是 401，都往下看 status
-        print(f"tower: 背景 loop 啟動失敗（結束碼 {proc.returncode}），看 {HOME / 'loop.out'}", file=sys.stderr)
-        return False
-    return True
 
 
 def read_status() -> dict:
@@ -723,69 +760,15 @@ def read_status() -> dict:
         return {}
 
 
-def agent_in_hand(work) -> int | None:
-    """手上有 agent 任務就印說明（結束碼 0）；租約沒了的那張收掉。沒有回 None。"""
-    cur = work.agent_current()
-    if cur and not cur.get("lost"):
-        return work.print_task(cur)
-    if cur:
-        work.finish_agent(cur, remember_it=False)
-    return None
-
-
-def agent_ask(work, quiet: bool = False) -> tuple[int | None, float]:
-    """問一次 agent 任務：領到就印說明，key 被撤、喊停也回 (結束碼, 0)；沒有回 (None, 幾秒後再問)。quiet：拒收、出錯只記 log。"""
-    try:
-        got = work.claim_agent()
-    except Unauthorized as e:
-        print(f"Tower 不認這台的 key 了（被撤或過期）：{e}。停下，不要重試；跟人說要一張新的報到 token。")
-        return 3, 0
-    except (OSError, subprocess.SubprocessError, ValueError, KeyError) as e:
-        got = {"task": None, "stop": False, "wait": 120, "did": f"領 agent 任務出錯：{e}"}
-    if got["did"]:
-        log(got["did"]) if quiet else print(got["did"], flush=True)
-    if got["task"]:
-        return work.print_task(got["task"]), 0
-    if got["stop"]:
-        print("Tower 喊停了，這個 session 可以結束。")
-        return 0, 0
-    return None, max(15, min(float(got["wait"] or 60), 300))
-
-
 def hold(minutes: float) -> int:
     """run --loop：安靜掛著最多 minutes 分鐘，背景 loop 死了就重開；手上或領得到 agent 任務就印說明結束（同 run），
     否則結束只印一行摘要和下一步（省 agent 的 token）。"""
     if code := prereqs():
         return code
-    if not ensure_loop(quiet=True):
-        return 1
     work = agent()
-    if (code := agent_in_hand(work)) is not None:
-        return code
-    began, deadline, ask_at = read_status().get("done", 0), time.monotonic() + minutes * 60, 0.0
-    while True:
-        status = read_status()
-        if status.get("state") == "unauthorized":
-            print(f"Tower 不認這台的 key 了（被撤或過期）：{status.get('error')}。停下，不要重試；跟人說要一張新的報到 token。")
-            return 3
-        if status.get("stopped"):
-            print("Tower 喊停了，這個 session 可以結束。")
-            return 0
-        if time.monotonic() >= deadline:
-            break
-        if time.monotonic() >= ask_at:
-            code, wait = agent_ask(work, quiet=True)
-            if code is not None:
-                return code
-            ask_at = time.monotonic() + wait
-        time.sleep(min(15, max(1, deadline - time.monotonic())))
-        if not read_status().get("stopped") and not ensure_loop(quiet=True):  # 喊停、401 時 loop 自己結束，不重開
-            return 1
-    done = int(status.get("done", 0))
-    error = f"｜錯誤（會自己重試）：{str(status.get('error'))[:120]}" if status.get("state") == "error" else ""
-    print(f"tower: {minutes:g} 分鐘內做完 {done - int(began)} 張（共 {done}）｜{status.get('state')}｜目前 {status.get('task') or '-'}{error}")
-    print(f"下一步：再執行 `{sys.executable} {ME} run --loop`（timeout 600000），中間不用說話、不用問人。")
-    return 0
+    if not work.ensure_loop(quiet=True):
+        return 1
+    return work.hold(minutes)
 
 
 def agent_run() -> int:
@@ -793,16 +776,16 @@ def agent_run() -> int:
     任務），最後一行說下一步。"""
     if code := prereqs():
         return code
-    if not ensure_loop():
-        return 1
     work = agent()
-    if (code := agent_in_hand(work)) is not None:
+    if not work.ensure_loop():
+        return 1
+    if (code := work.in_hand()) is not None:
         return code
     print(f"tower: 看進度最多 {WATCH_SECONDS // 60} 分鐘（指令工具的 timeout 請設 10 分鐘；被提早切斷也沒關係，背景照做）", flush=True)
     deadline, last, ask_at = time.monotonic() + WATCH_SECONDS, None, 0.0
     while time.monotonic() < deadline:
         if time.monotonic() >= ask_at:
-            code, wait = agent_ask(work)
+            code, wait = work.ask()
             if code is not None:
                 return code
             ask_at = time.monotonic() + wait

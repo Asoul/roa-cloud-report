@@ -38,7 +38,7 @@ PROJECTS = Path(os.environ.get("CLOUD_INBOX_PROJECTS", Path.home() / ".claude/pr
 STATE = HOME / "state.json"
 LOG = HOME / "report.log"
 URL_FILE = HOME / "url"  # install.sh 寫入的收件匣網址
-URL = os.environ.get("CLOUD_INBOX_URL") or (URL_FILE.read_text().strip() if URL_FILE.exists() else "")
+URL = (os.environ.get("CLOUD_INBOX_URL") or (URL_FILE.read_text() if URL_FILE.exists() else "")).strip().rstrip("/")
 CHUNK = 8 * 1024 * 1024  # 一次最多送多少明文；單行比這大就自己一包
 MAX_LINE = 24 * 1024 * 1024  # 比這大的單行收件匣收不下，停在那個檔
 TIMEOUT = 60
@@ -85,7 +85,7 @@ def pending(state: dict) -> list[tuple[str, int, bytes]]:
                 data = fh.read(CHUNK)
                 end = data.rfind(b"\n")
                 if end < 0:  # 還沒寫完一行，或一行比 CHUNK 大
-                    data += fh.read(MAX_LINE)
+                    data += fh.read(max(0, MAX_LINE - len(data)))
                     end = data.find(b"\n")
                     if end < 0:
                         if len(data) >= MAX_LINE:
@@ -121,7 +121,7 @@ def post(ciphertext: bytes) -> str:
     with tempfile.NamedTemporaryFile(dir=HOME, suffix=".age") as fh:
         fh.write(ciphertext)
         fh.flush()
-        config = [f'url = "{URL}/v1/upload"', f'data-binary = "@{fh.name}"', 'header = "Content-Type: application/octet-stream"']
+        config = [f'url = "{URL.rstrip("/")}/v1/upload"', f'data-binary = "@{fh.name}"', 'header = "Content-Type: application/octet-stream"']
         key = os.environ.get("CLOUD_INBOX_KEY", "")
         if key:
             config.append(f'header = "X-Inbox-Key: {key}"')

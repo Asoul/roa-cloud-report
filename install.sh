@@ -1,27 +1,41 @@
 #!/bin/sh
-# 在 Claude Code 雲端環境裝回報程式：Setup script 貼一行（installer 和 report.py 都由收件匣 Worker 發，不從 GitHub 拿）
-#   curl -fsSL <收件匣網址>/install.sh | sh -s -- <收件匣網址>
-# 裝 age（apt）、從收件匣下載 report.py 到 ~/.claude/cloud-inbox/、記下網址、把 Stop／SessionEnd hook 寫進 ~/.claude/settings.json。
-# 任何一步失敗都只印出來、照樣結束碼 0：setup script 失敗會讓 session 開不起來，回報不能拖垮工作。
+# 在雲端環境裝 Roa Tower 的程式：Setup script 貼一行（installer、report.py、tower.py 都由 Tower Worker 發，不從 GitHub 拿）
+#   curl -fsSL <Tower 網址>/install.sh | sh -s -- <Tower 網址>
+# 裝 age、openssl（apt，缺才裝）；下載 tower.py 到 ~/.roa-tower/（領任務的循環）；有 Claude Code 時再下載 report.py 到
+# ~/.claude/cloud-inbox/、把 Stop／SessionEnd hook 寫進 ~/.claude/settings.json（回報用量）。兩處都記下網址。
+# 任何一步失敗都只印出來、照樣結束碼 0：setup script 失敗會讓 session 開不起來，回報和派工不能拖垮工作。
 set -u
 URL="${1:-}"
 BASE="${CLOUD_INBOX_BASE:-$URL}"
 DIR="$HOME/.claude/cloud-inbox"
+TOWER="$HOME/.roa-tower"
+
+fetch() {  # fetch <檔名> <目的地>
+  curl -fsSL --max-time 60 "$BASE/$1" -o "$2.tmp" && mv "$2.tmp" "$2" || { echo "roa-tower: 下載 $1 失敗"; return 1; }
+}
 
 main() {
-  [ -n "$URL" ] || { echo "cloud-inbox: 少了收件匣網址（install.sh <網址>）"; return 1; }
-  if ! command -v age >/dev/null 2>&1; then
+  [ -n "$URL" ] || { echo "roa-tower: 少了 Tower 網址（install.sh <網址>）"; return 1; }
+  missing=""
+  command -v age >/dev/null 2>&1 || missing="$missing age"
+  command -v openssl >/dev/null 2>&1 || missing="$missing openssl"
+  if [ -n "$missing" ]; then
     SUDO=""
     [ "$(id -u)" = 0 ] || SUDO="sudo -n"
-    $SUDO apt-get update -qq >/dev/null && $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq age >/dev/null \
-      || { echo "cloud-inbox: apt 裝 age 失敗"; return 1; }
+    # shellcheck disable=SC2086
+    $SUDO apt-get update -qq >/dev/null && $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq $missing >/dev/null \
+      || { echo "roa-tower: apt 裝$missing 失敗"; return 1; }
   fi
+  mkdir -p "$TOWER" && chmod 700 "$TOWER" || return 1
+  fetch tower.py "$TOWER/tower.py" || return 1
+  printf '%s\n' "$URL" > "$TOWER/url"
+  echo "roa-tower: tower.py 裝好了（$TOWER/tower.py）"
+  [ -d "$HOME/.claude" ] || command -v claude >/dev/null 2>&1 || return 0
   mkdir -p "$DIR" && chmod 700 "$DIR" || return 1
-  curl -fsSL --max-time 60 "$BASE/report.py" -o "$DIR/report.py.tmp" && mv "$DIR/report.py.tmp" "$DIR/report.py" \
-    || { echo "cloud-inbox: 下載 report.py 失敗"; return 1; }
+  fetch report.py "$DIR/report.py" || return 1
   printf '%s\n' "$URL" > "$DIR/url"
   python3 "$DIR/report.py" install
 }
 
-main && echo "cloud-inbox: 裝好了（${DIR}）" || echo "cloud-inbox: 沒裝完，這個 session 不會回報"
+main && echo "roa-tower: 裝好了" || echo "roa-tower: 沒裝完（看上面哪一步失敗）"
 exit 0

@@ -7,8 +7,10 @@
   report.py status    印出每個檔送到哪裡、最近的紀錄
   report.py install   把 hook 寫進 ~/.claude/settings.json（install.sh 會叫）
 
-請求本身不帶 key：雲端環境的 network secret 會在 proxy 補上 X-Inbox-Key。測試時可用環境變數
-CLOUD_INBOX_KEY 自己帶（經 curl 的 stdin 設定檔送，不進 argv）。收件匣網址由 install.sh 寫進 ~/.claude/cloud-inbox/url，
+key：先照舊不帶，雲端環境的 network secret 會在 proxy 補上 X-Inbox-Key。回 401（這個環境沒設 network secret）
+而且有報到換來的 key（~/.roa-tower/key，tower.py enroll 寫的；權限要是 600、自己的檔且同一個 https Tower 才用）就改帶它重送，
+記在 auth，之後直接帶；它也 401（被撤、過期）就再試一次不帶。測試時可用環境變數 CLOUD_INBOX_KEY 自己帶。key 都經 curl 的
+stdin 設定檔送，不進 argv、不寫 log。收件匣網址由 install.sh 寫進 ~/.claude/cloud-inbox/url，
 或用 CLOUD_INBOX_URL 指定。其他環境變數：
 CLOUD_INBOX_PROJECTS（預設 ~/.claude/projects）、CLOUD_INBOX_HOME（狀態與 log，預設 ~/.claude/cloud-inbox）。
 
@@ -22,7 +24,9 @@ import gzip
 import hashlib
 import json
 import os
+import re
 import secrets
+import stat
 import shutil
 import subprocess
 import sys
@@ -39,6 +43,9 @@ PROJECTS = Path(os.environ.get("CLOUD_INBOX_PROJECTS", Path.home() / ".claude/pr
 STATE = HOME / "state.json"
 LOG = HOME / "report.log"
 URL_FILE = HOME / "url"  # install.sh 寫入的收件匣網址
+AUTH = HOME / "auth"  # "key-file"：這個環境沒有 network secret，改帶報到的 key
+KEY_FILE = Path(os.environ.get("TOWER_HOME") or Path.home() / ".roa-tower") / "key"  # tower.py enroll 換來的（0600）
+KEY_RE = re.compile(r"\A[A-Za-z0-9_-]{16,200}\Z")
 URL = (os.environ.get("CLOUD_INBOX_URL") or (URL_FILE.read_text() if URL_FILE.exists() else "")).strip().rstrip("/")
 CHUNK = 8 * 1024 * 1024  # 一次最多送多少明文；單行比這大就自己一包
 MAX_LINE = 24 * 1024 * 1024  # 比這大的單行收件匣收不下，停在那個檔
@@ -117,21 +124,72 @@ def bundle(host: str, parts: list[tuple[str, int, bytes]]) -> bytes:
     return gzip.compress(MAGIC + json.dumps(header).encode() + b"\n" + b"".join(d for _, _, d in parts), mtime=0)
 
 
-def post(ciphertext: bytes) -> str:
-    """POST 密文，回傳收件匣給的 id；失敗丟 RuntimeError。"""
+def enrolled_key() -> str:
+    """報到換來的 key；只送到 https 且同一個 Tower，檔案要是自己的一般檔、權限 600、內容像 key。值不寫 log。"""
+    try:
+        info = KEY_FILE.lstat()
+        tower_url = KEY_FILE.parent / "url"
+        same_site = not tower_url.exists() or tower_url.read_text().strip().rstrip("/") == URL.rstrip("/")
+    except OSError:
+        return ""
+    if not URL.startswith("https://") or not same_site:
+        log(f"不用 {KEY_FILE}：收件匣網址不是 https 或和 {tower_url} 不同站")
+        return ""
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        log(f"不用 {KEY_FILE}：不是自己的一般檔或權限不是 600（{stat.filemode(info.st_mode)}）")
+        return ""
+    try:
+        key = KEY_FILE.read_text().strip()
+    except (OSError, UnicodeDecodeError):
+        return ""
+    if not KEY_RE.match(key):
+        log(f"不用 {KEY_FILE}：內容不像 key")
+        return ""
+    return key
+
+
+def upload(ciphertext: bytes, key: str) -> tuple[int, str, str]:
+    """POST 一次，回傳 (HTTP 狀態碼, body, 錯誤說明)；curl 失敗狀態碼是 0。"""
     with tempfile.NamedTemporaryFile(dir=HOME, suffix=".age") as fh:
         fh.write(ciphertext)
         fh.flush()
         config = [f'url = "{URL.rstrip("/")}/v1/upload/{TYPE}"', f'data-binary = "@{fh.name}"', 'header = "Content-Type: application/octet-stream"']
-        key = os.environ.get("CLOUD_INBOX_KEY", "")
         if key:
             config.append(f'header = "X-Inbox-Key: {key}"')
         done = subprocess.run(["curl", "-sS", "--max-time", str(TIMEOUT), "-w", "\n%{http_code}", "-K", "-"],
                               input="\n".join(config) + "\n", capture_output=True, text=True, timeout=TIMEOUT + 10)
     body, _, code = done.stdout.rpartition("\n")
-    if done.returncode or code != "201":
-        raise RuntimeError(f"upload 失敗：curl {done.returncode} HTTP {code or '-'} {body[:200]} {done.stderr.strip()[:200]}")
-    return str(json.loads(body)["id"])
+    status = int(code) if code.isdigit() and not done.returncode else 0
+    return status, body, f"curl {done.returncode} HTTP {code or '-'} {body[:200]} {done.stderr.strip()[:200]}"
+
+
+def post(ciphertext: bytes) -> str:
+    """POST 密文，回傳收件匣給的 id；失敗丟 RuntimeError。帶哪把 key 見檔頭；換了就記進 AUTH。"""
+    key = os.environ.get("CLOUD_INBOX_KEY", "")
+    if key:
+        tries = [key]
+    else:
+        use_file = AUTH.exists() and AUTH.read_text().strip() == "key-file"
+        tries = ["file", ""] if use_file else ["", "file"]
+    error = ""
+    for i, how in enumerate(tries):
+        sent_key = enrolled_key() if how == "file" else how
+        if how == "file" and not sent_key:
+            continue
+        status, body, error = upload(ciphertext, sent_key)
+        if status == 201:
+            blob_id = str(json.loads(body)["id"])
+            if not key:
+                mode = "key-file" if how == "file" else "proxy"
+                if (AUTH.read_text().strip() if AUTH.exists() else "proxy") != mode:
+                    AUTH.write_text(mode + "\n")
+                    log(f"改帶報到的 key（{KEY_FILE}）" if how == "file" else "改回 network secret（不帶 key）")
+            return blob_id
+        if status != 401 or i == len(tries) - 1:
+            break
+        if how == "file":
+            log("報到的 key 被拒（401，被撤或過期；要重新報到：tower.py enroll），改試不帶 key")
+    raise RuntimeError(f"upload 失敗：{error}")
 
 
 def send() -> int:

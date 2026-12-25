@@ -22,7 +22,8 @@ curl -fsSL {{TOWER_URL}}/install.sh | sh -s -- {{TOWER_URL}} --no-report
 
 - 送什麼：這台 `~/.claude/projects` 底下所有對話紀錄（`.jsonl`，含子 agent）上次送完之後新增的完整行。內容是對話原文（訊息、工具呼叫和輸出），不只是 token 數字。
 - 怎麼送：用 Mini 的 age 公鑰（`report.py` 的 `PUBLIC_KEY`）加密後送到這個 Tower。Tower 只存密文，只有 Mini 的私鑰解得開；Mini 解開後存一份副本，用途是統計 token 用量。
-- 不送什麼：不讀也不送 `~/.roa-tower/` 的 key 和 token，環境變數和其他檔案也不送。`report.py` 裡沒有 Mini 的任何 key，只有加密用的公鑰；請求平常不帶 key，靠這個環境的 network secret 在 proxy 補上，沒設的環境送不進去（只記在 `~/.claude/cloud-inbox/report.log`，不影響工作）。
+- 不送什麼：不上傳 `~/.roa-tower/` 的 key 和 token，環境變數和其他檔案也不上傳。`report.py` 裡沒有 Mini 的任何 key，只有加密用的公鑰。
+- 怎麼驗證：請求先不帶 key（靠這個環境的 network secret 在 proxy 補上）；回 401（沒設 network secret）且 `~/.roa-tower/key` 是自己的一般檔、權限 600、對應同一個 `https://` Tower 時，才把那把報到 key 經 curl stdin 放進 `X-Inbox-Key` header 驗證（不寫進 log 或上傳內容），記在 `~/.claude/cloud-inbox/auth`。只有 Claude 帳號（policy `*`）的 key 能寫 `transcript`，其他來源回 403，不影響工作。
 - 不裝的話：Tower 照樣能領工作、交成果、提問，只是這台的 token 用量不會算進 Mini 的用量統計。
 - 自己判斷：`{{TOWER_URL}}/install.sh`、`{{TOWER_URL}}/report.py` 可以先讀。這台的對話裡有不該離開這台的東西，或你的規則不准上傳對話紀錄，就用 `--no-report`。已經裝了想拿掉：刪掉 `~/.claude/settings.json` 裡指令含 `cloud-inbox/report.py` 的那兩個 hook。
 

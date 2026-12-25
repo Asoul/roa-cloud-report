@@ -177,11 +177,11 @@ def agent_done(argv: list[str]) -> int:
         sys.exit("用法：tower.py done [--gave-up \"原因\"]")
     cur = agent_current()
     if not cur:
-        print("tower: 手上沒有 agent 任務。下一步：執行 run")
+        print("tower: 手上沒有 agent 任務。下一步：執行 run --loop")
         return 1
     base = Path(cur["dir"])
     if cur.get("lost"):
-        print(f"tower: {cur['id']} 的租約沒了（{cur['lost']}），這張不用交了。下一步：執行 run")
+        print(f"tower: {cur['id']} 的租約沒了（{cur['lost']}），這張不用交了。下一步：執行 run --loop")
         return finish_agent(cur, remember_it=False)
     header = {"task": cur["id"], "kind": cur["kind"], "status": "gave_up" if gave_up else "done", "sha": cur.get("sha"),
               "attempt": cur["attempt"], "host": T.host_id(), "seconds": round(time.time() - float(cur["claimed_at"]), 1),
@@ -222,10 +222,10 @@ def agent_done(argv: list[str]) -> int:
         print(f"Tower 不認這台的 key 了（被撤或過期）：{e}。停下，不要重試；跟人說要一張新的報到 token。")
         return 3
     except T.LeaseLost as e:
-        print(f"tower: {e}，這張不用交了。下一步：執行 run")
+        print(f"tower: {e}，這張不用交了。下一步：執行 run --loop")
         return finish_agent(cur, remember_it=False)
     T.log(f"agent 交了 {cur['id']}（{header['status']}，{len(payload)} bytes）")
-    print(f"tower: {cur['id']} 交了（{header['status']}）。下一步：再執行 `{sys.executable} {T.ME} run` 領下一張。")
+    print(f"tower: {cur['id']} 交了（{header['status']}）。下一步：再執行 `{sys.executable} {T.ME} run --loop`（timeout 600000）領下一張。")
     return finish_agent(cur, remember_it=True)
 
 
@@ -242,5 +242,5 @@ def print_task(cur: dict) -> int:
     base = Path(cur["dir"])
     print(f"tower: 手上有一張 {cur['kind']} 任務 {cur['id']}。")
     print(f"說明：{base / 'TASK.md'}" + (f"；工作目錄：{cur['repo']}" if cur.get("repo") else ""))
-    print(f"下一步：讀 {base / 'TASK.md'} 照做，做完執行 `{sys.executable} {T.ME} done`，再執行 run。")
+    print(f"下一步：讀 {base / 'TASK.md'} 照做，做完執行 `{sys.executable} {T.ME} done`，再執行 run --loop。")
     return 0

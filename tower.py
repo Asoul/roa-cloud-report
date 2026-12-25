@@ -6,6 +6,9 @@
   tower.py child-token [--ttl 秒]        替自己開的子 session 申請一張報到 token（權限不超過自己），印在最後一行
   tower.py run      給 agent 用：背景沒在跑就把 loop（test、build）開起來；有要 agent 做的任務（code、review、research）
                     就領一張、準備好工作目錄並印出說明後結束，沒有就看進度最多 WATCH_SECONDS 秒；最後一行說下一步
+  tower.py run --loop [--minutes 9]
+                    給雲端 agent 長時間掛著：同上，但中間不印進度（agent 不用每張都讀一次），背景 loop 死了就重開，
+                    最多阻塞 --minutes 分鐘（指令工具一次最多 10 分鐘），沒有 agent 任務時結束只印一行摘要和下一步
   tower.py done     agent 做完手上那張：照類型收改動、回答或報告，加密交回（--gave-up "原因"：做不了，交回給 Mini 另派）
   tower.py loop     前景一直做，Tower 喊停才結束（給腳本、常駐程序用）
   tower.py once     只領一張、做完就結束（沒任務也結束）
@@ -690,11 +693,8 @@ def agent():
     return tower_agent
 
 
-def agent_run() -> int:
-    """給 agent：確定背景 loop 在跑；手上或領得到 agent 任務就印說明結束，否則看 WATCH_SECONDS 秒的進度（每分鐘再問一次 agent
-    任務），最後一行說下一步。"""
-    if code := prereqs():
-        return code
+def ensure_loop(quiet: bool = False) -> bool:
+    """背景 loop 沒在跑就開一個（新 session，agent 的指令被砍也不會跟著死）。啟動就失敗回 False。"""
     HOME.mkdir(parents=True, exist_ok=True)
     lock, proc = (HOME / "loop.lock").open("a"), None
     try:
@@ -702,44 +702,109 @@ def agent_run() -> int:
         fcntl.flock(lock, fcntl.LOCK_UN)
         with (HOME / "loop.out").open("a") as out:
             proc = subprocess.Popen([sys.executable, str(ME), "loop"], stdin=subprocess.DEVNULL, stdout=out, stderr=out, start_new_session=True)
-        print("tower: 背景 loop 開起來了")
+        quiet or print("tower: 背景 loop 開起來了")
         time.sleep(3)
     except BlockingIOError:
-        print("tower: 背景 loop 在跑")
+        quiet or print("tower: 背景 loop 在跑")
     finally:
         lock.close()
     if proc is not None and proc.poll() not in (None, 0, 3):  # 0 是喊停或別的 loop 搶鎖、3 是 401，都往下看 status
         print(f"tower: 背景 loop 啟動失敗（結束碼 {proc.returncode}），看 {HOME / 'loop.out'}", file=sys.stderr)
-        return 1
-    work = agent()
+        return False
+    return True
+
+
+def read_status() -> dict:
+    try:
+        return json.loads(STATUS.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def agent_in_hand(work) -> int | None:
+    """手上有 agent 任務就印說明（結束碼 0）；租約沒了的那張收掉。沒有回 None。"""
     cur = work.agent_current()
     if cur and not cur.get("lost"):
         return work.print_task(cur)
     if cur:
         work.finish_agent(cur, remember_it=False)
+    return None
+
+
+def agent_ask(work, quiet: bool = False) -> tuple[int | None, float]:
+    """問一次 agent 任務：領到就印說明，key 被撤、喊停也回 (結束碼, 0)；沒有回 (None, 幾秒後再問)。quiet：拒收、出錯只記 log。"""
+    try:
+        got = work.claim_agent()
+    except Unauthorized as e:
+        print(f"Tower 不認這台的 key 了（被撤或過期）：{e}。停下，不要重試；跟人說要一張新的報到 token。")
+        return 3, 0
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError) as e:
+        got = {"task": None, "stop": False, "wait": 120, "did": f"領 agent 任務出錯：{e}"}
+    if got["did"]:
+        log(got["did"]) if quiet else print(got["did"], flush=True)
+    if got["task"]:
+        return work.print_task(got["task"]), 0
+    if got["stop"]:
+        print("Tower 喊停了，這個 session 可以結束。")
+        return 0, 0
+    return None, max(15, min(float(got["wait"] or 60), 300))
+
+
+def hold(minutes: float) -> int:
+    """run --loop：安靜掛著最多 minutes 分鐘，背景 loop 死了就重開；手上或領得到 agent 任務就印說明結束（同 run），
+    否則結束只印一行摘要和下一步（省 agent 的 token）。"""
+    if code := prereqs():
+        return code
+    if not ensure_loop(quiet=True):
+        return 1
+    work = agent()
+    if (code := agent_in_hand(work)) is not None:
+        return code
+    began, deadline, ask_at = read_status().get("done", 0), time.monotonic() + minutes * 60, 0.0
+    while True:
+        status = read_status()
+        if status.get("state") == "unauthorized":
+            print(f"Tower 不認這台的 key 了（被撤或過期）：{status.get('error')}。停下，不要重試；跟人說要一張新的報到 token。")
+            return 3
+        if status.get("stopped"):
+            print("Tower 喊停了，這個 session 可以結束。")
+            return 0
+        if time.monotonic() >= deadline:
+            break
+        if time.monotonic() >= ask_at:
+            code, wait = agent_ask(work, quiet=True)
+            if code is not None:
+                return code
+            ask_at = time.monotonic() + wait
+        time.sleep(min(15, max(1, deadline - time.monotonic())))
+        if not read_status().get("stopped") and not ensure_loop(quiet=True):  # 喊停、401 時 loop 自己結束，不重開
+            return 1
+    done = int(status.get("done", 0))
+    error = f"｜錯誤（會自己重試）：{str(status.get('error'))[:120]}" if status.get("state") == "error" else ""
+    print(f"tower: {minutes:g} 分鐘內做完 {done - int(began)} 張（共 {done}）｜{status.get('state')}｜目前 {status.get('task') or '-'}{error}")
+    print(f"下一步：再執行 `{sys.executable} {ME} run --loop`（timeout 600000），中間不用說話、不用問人。")
+    return 0
+
+
+def agent_run() -> int:
+    """給 agent：確定背景 loop 在跑；手上或領得到 agent 任務就印說明結束，否則看 WATCH_SECONDS 秒的進度（每分鐘再問一次 agent
+    任務），最後一行說下一步。"""
+    if code := prereqs():
+        return code
+    if not ensure_loop():
+        return 1
+    work = agent()
+    if (code := agent_in_hand(work)) is not None:
+        return code
     print(f"tower: 看進度最多 {WATCH_SECONDS // 60} 分鐘（指令工具的 timeout 請設 10 分鐘；被提早切斷也沒關係，背景照做）", flush=True)
     deadline, last, ask_at = time.monotonic() + WATCH_SECONDS, None, 0.0
     while time.monotonic() < deadline:
         if time.monotonic() >= ask_at:
-            try:
-                got = work.claim_agent()
-            except Unauthorized as e:
-                print(f"Tower 不認這台的 key 了（被撤或過期）：{e}。停下，不要重試；跟人說要一張新的報到 token。")
-                return 3
-            except (OSError, subprocess.SubprocessError, ValueError, KeyError) as e:
-                got = {"task": None, "stop": False, "wait": 120, "did": f"領 agent 任務出錯：{e}"}
-            if got["did"]:
-                print(got["did"], flush=True)
-            if got["task"]:
-                return work.print_task(got["task"])
-            if got["stop"]:
-                print("Tower 喊停了，這個 session 可以結束。")
-                return 0
-            ask_at = time.monotonic() + max(15, min(float(got["wait"] or 60), 300))
-        try:
-            status = json.loads(STATUS.read_text())
-        except (OSError, ValueError):
-            status = {}
+            code, wait = agent_ask(work)
+            if code is not None:
+                return code
+            ask_at = time.monotonic() + wait
+        status = read_status()
         line = f"{status.get('state')}｜做完 {status.get('done', 0)} 張｜目前 {status.get('task') or '-'}｜上一張 {status.get('last') or '-'}"
         if line != last:
             print(f"{now().astimezone().strftime('%H:%M:%S')} {line}", flush=True)
@@ -807,7 +872,7 @@ def enroll(args: list[str]) -> int:
           f"類型 {reply.get('kinds')}，到 {until}（快到期會自己續）。key 存在 {KEY_FILE}（0600），不要印出來。")
     if PLATFORM not in reply.get("platforms", []):
         print(f"tower: 注意：這台是 {PLATFORM}，但 key 只准 {reply.get('platforms')}，領不到任務。", file=sys.stderr)
-    print(f"下一步：執行 `{sys.executable} {ME} run`，照它最後一行說的做。")
+    print(f"下一步：執行 `{sys.executable} {ME} run --loop`（timeout 600000），照它最後一行說的做。")
     return 0
 
 
@@ -835,6 +900,11 @@ if __name__ == "__main__":
         sys.exit(enroll(sys.argv[2:]))
     if sys.argv[1:2] == ["child-token"]:
         sys.exit(child_token(sys.argv[2:]))
+    if sys.argv[1:3] == ["run", "--loop"]:
+        rest = sys.argv[3:]
+        if rest[:1] == ["--minutes"] and len(rest) == 2 and re.fullmatch(r"\d+(\.\d+)?", rest[1]) and 0 < float(rest[1]) <= 600:
+            sys.exit(hold(float(rest[1])))
+        sys.exit(hold(9) if not rest else __doc__)
     commands = {"run": agent_run, "loop": loop, "once": lambda: loop(single=True), "status": show_status, "ask": ask,
                 "beat": lambda: agent().agent_beat()}
     if len(sys.argv) >= 2 and sys.argv[1] == "done":

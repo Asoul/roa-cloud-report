@@ -17,11 +17,11 @@ Claude Code 雲端 session 的用量回報：把這台 VM 上 `~/.claude/project
 - **Setup script**：
 
   ```sh
-  curl -fsSL https://raw.githubusercontent.com/Asoul/roa-cloud-report/main/install.sh | sh -s -- <收件匣網址>
+  curl -fsSL <收件匣網址>/install.sh | sh -s -- <收件匣網址>
   ```
 
-  installer 用 apt 裝 `age`、下載 `report.py` 到 `~/.claude/cloud-inbox/`、記下網址，並把 Stop／SessionEnd hook 寫進 `~/.claude/settings.json`。任何一步失敗都只印訊息、照樣結束碼 0，不會讓 session 開不起來。
+  installer 和 `report.py` 都由收件匣發（內容和這裡的檔案相同，部署收件匣時打包進去），不從這個 repo 下載，所以這個 repo 被改也不會影響已設好的環境；這裡只放說明和原始碼。installer 用 apt 裝 `age`、從收件匣下載 `report.py` 到 `~/.claude/cloud-inbox/`、記下網址，並把 Stop／SessionEnd hook 寫進 `~/.claude/settings.json`。任何一步失敗都只印訊息、照樣結束碼 0，不會讓 session 開不起來。
 
 ## 回報格式
 
-`POST <收件匣網址>/v1/upload`，body 是 [age](https://age-encryption.org) 密文（X25519，收件人是 `report.py` 的 `PUBLIC_KEY`）。明文 gzip 過，內容是一行 `ROA-CLOUD-INBOX 1`、一行 JSON header（`host`、`sent_at`、`entries`：每段的 `path`、`offset`、`length`、`sha256`），後面接各段原始位元組。只送完整的行；收件匣回 201 才記下 offset，失敗下次從原處重送。
+`POST <收件匣網址>/v1/upload/transcript`，body 是 [age](https://age-encryption.org) 密文（X25519，收件人是 `report.py` 的 `PUBLIC_KEY`）。明文 gzip 過，內容是一行 `ROA-CLOUD-INBOX 1`、一行 JSON header（`host`、`sent_at`、`entries`：每段的 `path`、`offset`、`length`、`sha256`），後面接各段原始位元組。只送完整的行；收件匣回 201 才記下 offset，失敗下次從原處重送。收件匣依寫入 key 決定能寫哪些類型、每天能送多少；超量回 429，下一輪或隔天自動補送。

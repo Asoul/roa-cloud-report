@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Claude Code 雲端 session 的回報程式：把 ~/.claude/projects 底下 transcript（含 subagents）新增的完整行，
-用 Mini 的 age 公鑰加密後 POST 到收件匣。只用 Python 標準庫、age、curl。
+用 Mini 的 age 公鑰加密後 POST 到收件匣（類型 transcript）。只用 Python 標準庫、age、curl。
 
   report.py hook      Stop／SessionEnd hook 用：在背景跑 send，自己馬上結束，不卡 session
   report.py send      送一次：掃描、加密、POST，成功才記下每個檔送到的 offset；失敗下次補送
@@ -33,6 +33,7 @@ from pathlib import Path
 
 PUBLIC_KEY = "age1q4twhsqcfmesp4m06n59vtckglqlmt458ntr6a2selw8vd4lhfjs8ts2md"
 MAGIC = b"ROA-CLOUD-INBOX 1\n"
+TYPE = "transcript"  # 收件匣依寫入 key 決定能不能寫這個類型、每日限量多少；超量回 429，offset 不前進，之後補送
 HOME = Path(os.environ.get("CLOUD_INBOX_HOME", Path.home() / ".claude/cloud-inbox"))
 PROJECTS = Path(os.environ.get("CLOUD_INBOX_PROJECTS", Path.home() / ".claude/projects"))
 STATE = HOME / "state.json"
@@ -121,7 +122,7 @@ def post(ciphertext: bytes) -> str:
     with tempfile.NamedTemporaryFile(dir=HOME, suffix=".age") as fh:
         fh.write(ciphertext)
         fh.flush()
-        config = [f'url = "{URL.rstrip("/")}/v1/upload"', f'data-binary = "@{fh.name}"', 'header = "Content-Type: application/octet-stream"']
+        config = [f'url = "{URL.rstrip("/")}/v1/upload/{TYPE}"', f'data-binary = "@{fh.name}"', 'header = "Content-Type: application/octet-stream"']
         key = os.environ.get("CLOUD_INBOX_KEY", "")
         if key:
             config.append(f'header = "X-Inbox-Key: {key}"')

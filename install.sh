@@ -1,11 +1,11 @@
 #!/bin/sh
-# 在 Claude Code 雲端環境裝回報程式：Setup script 貼一行
-#   curl -fsSL https://raw.githubusercontent.com/Asoul/roa-cloud-report/main/install.sh | sh -s -- <收件匣網址>
-# 裝 age（apt）、下載 report.py 到 ~/.claude/cloud-inbox/、記下網址、把 Stop／SessionEnd hook 寫進 ~/.claude/settings.json。
+# 在 Claude Code 雲端環境裝回報程式：Setup script 貼一行（installer 和 report.py 都由收件匣 Worker 發，不從 GitHub 拿）
+#   curl -fsSL <收件匣網址>/install.sh | sh -s -- <收件匣網址>
+# 裝 age（apt）、從收件匣下載 report.py 到 ~/.claude/cloud-inbox/、記下網址、把 Stop／SessionEnd hook 寫進 ~/.claude/settings.json。
 # 任何一步失敗都只印出來、照樣結束碼 0：setup script 失敗會讓 session 開不起來，回報不能拖垮工作。
 set -u
 URL="${1:-}"
-BASE="${CLOUD_INBOX_BASE:-https://raw.githubusercontent.com/Asoul/roa-cloud-report/main}"
+BASE="${CLOUD_INBOX_BASE:-$URL}"
 DIR="$HOME/.claude/cloud-inbox"
 
 main() {

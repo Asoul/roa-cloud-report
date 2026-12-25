@@ -1,7 +1,7 @@
 #!/bin/sh
 # 在雲端環境裝 Roa Tower 的程式：Setup script 貼一行（installer、report.py、tower.py 都由 Tower Worker 發，不從 GitHub 拿）
 #   curl -fsSL <Tower 網址>/install.sh | sh -s -- <Tower 網址>
-# 裝 age、openssl（apt，缺才裝）；下載 tower.py 到 ~/.roa-tower/（領任務的循環）；有 Claude Code 時再下載 report.py 到
+# 裝 age、openssl（Linux 用 apt、Mac 用 Homebrew 的 openssl@3，缺才裝）；下載 tower.py 到 ~/.roa-tower/（領任務的循環）；有 Claude Code 時再下載 report.py 到
 # ~/.claude/cloud-inbox/、把 Stop／SessionEnd hook 寫進 ~/.claude/settings.json（回報用量）。兩處都記下網址。
 # 任何一步失敗都只印出來、照樣結束碼 0：setup script 失敗會讓 session 開不起來，回報和派工不能拖垮工作。
 set -u
@@ -18,13 +18,22 @@ main() {
   [ -n "$URL" ] || { echo "roa-tower: 少了 Tower 網址（install.sh <網址>）"; return 1; }
   missing=""
   command -v age >/dev/null 2>&1 || missing="$missing age"
-  command -v openssl >/dev/null 2>&1 || missing="$missing openssl"
-  if [ -n "$missing" ]; then
-    SUDO=""
-    [ "$(id -u)" = 0 ] || SUDO="sudo -n"
-    # shellcheck disable=SC2086
-    $SUDO apt-get update -qq >/dev/null && $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq $missing >/dev/null \
-      || { echo "roa-tower: apt 裝$missing 失敗"; return 1; }
+  if [ "$(uname -s)" = Darwin ]; then  # Mac（例如 Grok 的雲端機器）：系統的 openssl 是 LibreSSL，驗不了 Ed25519，要 Homebrew 的 OpenSSL 3
+    [ -x /opt/homebrew/opt/openssl@3/bin/openssl ] || [ -x /usr/local/opt/openssl@3/bin/openssl ] || missing="$missing openssl@3"
+    if [ -n "$missing" ]; then
+      command -v brew >/dev/null 2>&1 || { echo "roa-tower: 沒有 Homebrew，裝不了$missing"; return 1; }
+      # shellcheck disable=SC2086
+      HOMEBREW_NO_AUTO_UPDATE=1 brew install -q $missing >/dev/null || { echo "roa-tower: brew 裝$missing 失敗"; return 1; }
+    fi
+  else
+    command -v openssl >/dev/null 2>&1 || missing="$missing openssl"
+    if [ -n "$missing" ]; then
+      SUDO=""
+      [ "$(id -u)" = 0 ] || SUDO="sudo -n"
+      # shellcheck disable=SC2086
+      $SUDO apt-get update -qq >/dev/null && $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq $missing >/dev/null \
+        || { echo "roa-tower: apt 裝$missing 失敗"; return 1; }
+    fi
   fi
   mkdir -p "$TOWER" && chmod 700 "$TOWER" || return 1
   fetch tower.py "$TOWER/tower.py" || return 1

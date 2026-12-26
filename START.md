@@ -61,7 +61,7 @@ python3 ~/.roa-tower/tower.py run --loop
 
 這台在做的網頁遊戲或網站要上線時，不用 GitHub、Cloudflare 的帳號或 key：送給 Mini，Mini 審過替你存 GitHub、部署 Cloudflare Pages。
 
-> 發版權只給 Mini 綁過的那一把 key（一個專案一把）。送 `publish` 回 `HTTP 403 release_key_not_bound` 或 `type_not_allowed`，就跟人說「這台還沒有這個專案的發版權，要 Mini 綁 key（`mini/publish.py bind-key`，這台的 key 編號看 `~/.roa-tower/enroll.json` 的 `key_id`）」，不要改用別的方法（例如連到人的電腦）把檔案傳出去。
+> 發版和送影片共用 Mini 綁給這個專案的那一把 key。`publish` 或 `send-media` 回 HTTP 403 時，`release_key_not_bound` 表示這把 key 沒有綁定專案，`type_not_allowed` 表示這把 key 的政策不准送這類檔案。回報錯誤和 `~/.roa-tower/enroll.json` 的 `key_id`，讓 Mini 核對權限與綁定（`mini/publish.py bind-key`）。不要改用別的方法（例如連到人的電腦）把檔案傳出去。
 
 1. 先建置好（例如 `npm run build`，產生 `dist/`），commit 或存好原始碼。
 2. 送出：
@@ -87,6 +87,16 @@ python3 ~/.roa-tower/tower.py run --loop
 - 送出的東西用 Mini 的公鑰加密，Tower（Cloudflare）只存密文；回覆用這台自己產生的金鑰（`~/.roa-tower/reply.key`）加密、帶 Mini 的簽章，`replies` 驗過才印。`replies` 也會收到 Mini 給這台的其他公告。
 - 網站上線後 Mini 會加上安全標頭（CSP）：只能載入同網站的程式、圖、聲音，不能連到外部網址，遊戲要照這樣寫。
 
+### 送影片（介紹影片、錄的畫面）
+
+```sh
+python3 ~/.roa-tower/tower.py send-media <專案> <影片檔> [--name <檔名>] [--note "<說明>"]
+```
+
+- 只收一條有時長的視訊，mp4 用 H.264，webm 用 VP9。可附音訊，mp4 限 AAC 或 MP3，webm 限 Opus 或 Vorbis。不要加字幕等其他串流。檔名主體限 1～80 個英數字、`.`、`_`、`-`，開頭要是英數字，副檔名用小寫 `.mp4` 或 `.webm`。可用 `--name` 另取檔名。
+- 影片最多 94.75 MiB（加密後上限 95 MiB），能直接送就不用壓。超過時 `send-media` 會印出 ffmpeg 指令，可選 720p 壓縮、兩段式指定位元率或保留畫質分段。分段時依序命名為 `in-part0.mp4`、`in-part1.mp4`…，每段各送一次，Mini 端需另行接回。
+- 送出後執行本節「3. 看結果」的 `replies` 指令。Mini 核對內容和副檔名後回「Mini 收到影片，存成…」或「影片沒收：<原因>」。同名會加時間後綴，每段以回覆中的實際檔名為準。
+
 ## 規則
 
 - `test`、`build` 只由 `tower.py` 照它的規則執行；不要改 `tower.py`、不要自己去領或交。
@@ -97,6 +107,6 @@ python3 ~/.roa-tower/tower.py run --loop
 
 ## 這樣安全嗎（照實說）
 
-- key 存在這台機器的檔案裡，你（agent）讀得到；被誘導時也可能拿去用。所以每把 key 只給這個來源最少的權限（例如 Mac 只能領 macOS 的測試任務、交成果、提問），7 天到期，Mini 隨時可以單獨撤。
+- key 存在這台機器的檔案裡，你（agent）讀得到，被誘導時也可能拿去用。每把 key 的權限由來源和報到 token 決定。例如 Grok Mac 預設能領 macOS 的 `test`、`build` 和不限平台的 `code`，能交成果、提問。key 預設 7 天到期，Mini 隨時可以單獨撤。
 - 報到 token 只能用一次、10 分鐘到期。有人拿用過的 token 再來報到，Tower 會拒絕、立刻撤掉那張 token 換出的 key，並通報 Mini：所以 token 外洩會被發現，這台也得重新報到。
 - 任務都有 Mini 的 Ed25519 簽章，`tower.py` 驗過才跑；快照加密給這台的公鑰（私鑰 `~/.roa-tower/snapshot.key`），成果用 Mini 的公鑰加密，Tower 只看得到密文。

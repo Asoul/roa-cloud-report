@@ -312,7 +312,8 @@ def _create_job_user(log):
 
 def _verify_job_user(user) -> None:
     def run(argv: list[str], timeout: int = 300) -> subprocess.CompletedProcess:
-        cmd, env = native_command(user, argv, {})
+        # 兩邊的家目錄都是 0700，必須先由 sudo 切換帳號，再由 env -C 切換目錄。
+        cmd, env = native_command(user, argv, {}, cwd=user.pw_dir)
         return subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=timeout)
     if run(["/usr/bin/true"]).returncode:
         raise OSError("runner 用 sudo -n -u 切不到任務帳號")
@@ -334,11 +335,11 @@ def _verify_job_user(user) -> None:
         raise OSError("任務帳號的 git safe.directory 設不起來")
 
 
-def native_command(user, argv: list[str], extra: dict) -> tuple[list[str], dict]:
+def native_command(user, argv: list[str], extra: dict, *, cwd: str | None = None) -> tuple[list[str], dict]:
     if user is None:
         raise OSError("原生模擬器工作需要獨立的 TOWER_JOB_USER")
     env = {"PATH": SYSTEM_PATH, "LANG": "C", **extra, "HOME": user.pw_dir, "USER": user.pw_name, "LOGNAME": user.pw_name}
-    return (["/usr/bin/sudo", "-n", "-H", "-u", user.pw_name, "--", "/usr/bin/env", "-i",
+    return (["/usr/bin/sudo", "-n", "-H", "-u", user.pw_name, "--", "/usr/bin/env", "-i", *(["-C", cwd] if cwd else []),
              *(f"{k}={v}" for k, v in env.items()), *argv], {"PATH": "/usr/bin:/bin"})
 
 
@@ -367,8 +368,10 @@ def is_native_workspace(work: Path) -> bool:
     return work.parent == _native_root() and work.name.startswith("roa-tower-native-")
 
 
-TOOLS_MOUNT = "/opt/roa-tools"  # body.tools 在沙盒裡的位置（唯讀）；python 的 bin 排在 PATH 最前面
-TOOL_HOSTS = {"python": {"github.com"}, "wheel": {"files.pythonhosted.org"}, "deb": {"archive.ubuntu.com", "security.ubuntu.com"}}
+TOOLS_MOUNT = "/opt/roa-tools"  # body.tools 在沙盒裡的位置（唯讀）；python、go、node 的 bin 排在 PATH 最前面
+TOOL_HOSTS = {"python": {"github.com"}, "wheel": {"files.pythonhosted.org"}, "go": {"dl.google.com"}, "node": {"nodejs.org"},
+              "deb": {"archive.ubuntu.com", "security.ubuntu.com"}}
+RUNTIMES = ("python", "go", "node")  # 各最多一份，裝在 <工具目錄>/<類型>
 PYTHON_REDIRECT_HOSTS = TOOL_HOSTS["python"] | {"release-assets.githubusercontent.com"}
 TOOL_BYTES, TOOLSETS_KEPT = 1 << 30, 3  # 一份工具下載總量上限；留最近用過的幾份
 
@@ -379,7 +382,7 @@ def _tool_url_allowed(url: str, hosts: set[str]) -> bool:
 
 
 def tool_list(tools) -> list[dict]:
-    """body.tools（Mini 簽過）：[{kind, url, sha256}]，各類只收固定的 HTTPS 站，最多一個 python，wheel 要有 python。"""
+    """body.tools（Mini 簽過）：[{kind, url, sha256}]，各類只收固定的 HTTPS 站，python、go、node 各最多一個，wheel 要有 python。"""
     if sys.platform != "linux":
         raise ValueError("tools 只在 Linux 準備")
     if not isinstance(tools, list) or not 0 < len(tools) <= 64:
@@ -391,8 +394,8 @@ def tool_list(tools) -> list[dict]:
                 or not re.fullmatch(r"[0-9a-f]{64}", item["sha256"])):
             raise ValueError("工具項目的類型、網址或雜湊不對")
     kinds = [item["kind"] for item in tools]
-    if kinds.count("python") > 1 or ("wheel" in kinds and "python" not in kinds):
-        raise ValueError("tools 最多一個 python，有 wheel 就要有 python")
+    if any(kinds.count(kind) > 1 for kind in RUNTIMES) or ("wheel" in kinds and "python" not in kinds):
+        raise ValueError("tools 的 python、go、node 各最多一個，有 wheel 就要有 python")
     return tools
 
 
@@ -415,7 +418,7 @@ def _fetch_tool(item: dict, dest: Path, budget: int) -> int:
         if status == "200":
             _verify_tool(dest, item["sha256"])
             return downloaded
-        if status not in ("301", "302", "303", "307", "308") or not _tool_url_allowed(url, hosts):
+        if kind in ("go", "node") or status not in ("301", "302", "303", "307", "308") or not _tool_url_allowed(url, hosts):
             raise OSError(f"{dest.name} 轉址不符（HTTP {status}）")
         dest.unlink(missing_ok=True)
     raise OSError(f"{dest.name} 轉址過多")
@@ -452,6 +455,19 @@ def _unpack_wheel(path: Path, site: Path) -> None:
             target.chmod(0o755 if (info.external_attr >> 16) & 0o111 else 0o644)
 
 
+def _unpack_runtime(path: Path, tree: Path, kind: str) -> None:
+    """go、node 的官方 tar.gz：只有一個頂層資料夾、裡面有 bin/<kind>，解開後改名成 <kind>。"""
+    stage = tree / f".{kind}"
+    stage.mkdir()
+    with tarfile.open(path) as tar:
+        tar.extractall(stage, filter="data")
+    tops = list(stage.iterdir())
+    if len(tops) != 1 or tops[0].is_symlink() or not (tops[0] / "bin" / kind).is_file():
+        raise OSError(f"{kind} 工具包不是官方 tar.gz 的格式")
+    tops[0].rename(tree / kind)
+    stage.rmdir()
+
+
 def _install_debs(debs: list[Path]) -> None:
     """deb 裝進系統（沙盒唯讀看得到 /usr）：已是同一版的略過。"""
     want = []
@@ -479,7 +495,7 @@ def prepare_tools(tower_home: Path, tools) -> Path:
         raise OSError("工具目錄不合法")
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     dest = root / hashlib.sha256(json.dumps(items, sort_keys=True).encode()).hexdigest()[:16]
-    ordered = sorted(items, key=lambda i: ("python", "wheel", "deb").index(i["kind"]))
+    ordered = sorted(items, key=lambda i: ("python", "wheel", "go", "node", "deb").index(i["kind"]))
     debs = [(f"{index}.deb", item["sha256"]) for index, item in enumerate(ordered) if item["kind"] == "deb"]
     with (root / ".lock").open("a") as lock:
         import fcntl
@@ -508,6 +524,8 @@ def prepare_tools(tower_home: Path, tools) -> Path:
                             raise OSError("python 工具包不是 install_only 的格式")
                     elif item["kind"] == "wheel":
                         _unpack_wheel(got, sites[0])
+                    elif item["kind"] in RUNTIMES:
+                        _unpack_runtime(got, tree, item["kind"])
                     else:
                         got.rename(tree / got.name)
                 _install_debs([tree / name for name, _ in debs])
@@ -551,8 +569,8 @@ def job_command(tower_home: Path, repo: Path, argv: list[str], extra: dict, tool
         raise ValueError("Tower 憑證目錄不可放在要給任務讀取的工具目錄")
     env = {"PATH": SYSTEM_PATH, "LANG": "C", **extra,
            "HOME": str(home), "TMPDIR": str(tmp), "XDG_CONFIG_HOME": str(home / ".config"), "GIT_CONFIG_NOSYSTEM": "1"}
-    if tools is not None and (tools / "python/bin").is_dir():
-        env["PATH"] = f"{TOOLS_MOUNT}/python/bin:{env['PATH']}"
+    if tools is not None and (bins := [f"{TOOLS_MOUNT}/{kind}/bin" for kind in RUNTIMES if (tools / kind / "bin").is_dir()]):
+        env["PATH"] = ":".join([*bins, env["PATH"]])
     # Only the inner process sees task-specified loader/shell variables.
     command = ["/usr/bin/env", "-i", *(f"{k}={v}" for k, v in env.items()), *argv]
     outer = {"PATH": "/usr/bin:/bin"}

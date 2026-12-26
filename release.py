@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Roa Tower 的發版（雲端端）：把一個專案的原始碼和建置好的靜態網站加密送給 Mini，Mini 審過才存 GitHub、部署 Cloudflare Pages。
-tower.py 的 publish、replies 指令用這支（install.sh 裝在 ~/.roa-tower/release.py）。只用 Python 標準庫、curl、age、openssl。
+tower.py 的 publish、send-media、replies 指令用這支（install.sh 裝在 ~/.roa-tower/release.py）。只用 Python 標準庫、curl、age、openssl。
 
   tower.py publish <專案> <目錄> [--dist <建置目錄>] [--version <版本>] [--note <說明>] [--production] [--checked]
       沒加 --checked 只跑檔案規則、印出送出前的自查清單（Mini 兩家審查員擋下的條件），不送；照清單查完再加 --checked 送出。
@@ -8,6 +8,10 @@ tower.py 的 publish、replies 指令用這支（install.sh 裝在 ~/.roa-tower/
       （Mini 不用它：Mini 在沙箱裡從原始碼重建、跑測試，只部署自己建的；送來的 dist 只用來先擋檔案規則）。
       預設只上測試網址。--production：請 Mini 也上正式網址；要那個專案在 Mini 准了才會上，否則照樣只上測試網址
       （Mini 回覆會說）。--preview 是舊寫法，等於預設。送出後 Mini 約 10～40 分鐘內處理。
+  tower.py send-media <專案> <影片檔> [--name <檔名>] [--note <說明>]
+      把一支介紹影片（mp4：H.264；webm：VP9）加密送給 Mini，Mini 確認真的是影片後放進那個專案的影片資料夾（不覆蓋同名檔），
+      再回覆「收到」或沒收的原因（用 replies 看）。發版權綁在哪把 key，影片就只有那把送得出去。
+      原始影片上限 94.75 MiB，密文上限 95 MiB。超過上限時會印出壓縮和分段指令。
   tower.py replies [--wait <分鐘>]
       看 Mini 給這台的回覆（發版結果、公告）：驗 Mini 的簽章、用這台的回覆金鑰解開，印出後從 Tower 刪掉（副本留在 ~/.roa-tower/replies/）。
       --wait：還沒有新回覆就每 30 秒再看一次，最多等這麼久（最多 8 分鐘，指令工具的 timeout 設 10 分鐘）。
@@ -54,6 +58,16 @@ DIST_EXT = {".html", ".js", ".mjs", ".css", ".json", ".map", ".png", ".jpg", ".j
             ".webmanifest", ".xml"}
 DIST_BLOCK = {"_worker.js", "_routes.json", "_headers", "_redirects", "functions"}  # Pages 會當成伺服器程式或設定
 PART_RE = re.compile(r"\A[^\x00-\x1f\x7f/\\]{1,120}\Z")
+MEDIA_NAME_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,79}\.(mp4|webm)\Z")  # Mini 也用這份核對檔名
+MAX_MEDIA_CIPHER = 95 << 20  # Tower 的 media 上限（worker/src/index.ts MEDIA_MAX_BYTES）
+MAX_MEDIA = MAX_MEDIA_CIPHER - (256 << 10)  # 留 256 KiB 給 header 與 age 的開銷
+SHRINK = ("原始影片上限 94.75 MiB，密文上限 95 MiB。可先壓成 720p：\n"
+          "  ffmpeg -i in.mp4 -vf scale=-2:720 -c:v libx264 -preset slow -crf 26 -c:a aac -b:a 128k -movflags +faststart out.mp4\n"
+          "還太大就把 -crf 調高（28、30），或改用兩段式設定視訊位元率（以下用 6000k 示範，轉完再確認大小）：\n"
+          "  ffmpeg -y -i in.mp4 -vf scale=-2:720 -c:v libx264 -b:v 6000k -pass 1 -an -f null /dev/null && \\\n"
+          "  ffmpeg -i in.mp4 -vf scale=-2:720 -c:v libx264 -b:v 6000k -pass 2 -c:a aac -b:a 128k -movflags +faststart out.mp4\n"
+          "要保留原畫質可分段送（檔名帶 -part0、-part1…）。Mini 需按段號手動用 ffmpeg concat 接回：\n"
+          "  ffmpeg -i in.mp4 -c copy -f segment -segment_time 60 -reset_timestamps 1 in-part%d.mp4")
 # Mini 兩家審查員擋下（block）的條件：mini/publish_review.py 的 REVIEW_PROMPT 直接用這份組成（tests/test_publish.py 核對），
 # 改這裡就是改審查條件。publish 送出前印成自查清單。
 REVIEW_BLOCKS = (
@@ -308,6 +322,56 @@ def publish(tower, args: list[str]) -> int:
     return 0
 
 
+def send_media(tower, args: list[str]) -> int:
+    """tower.py send-media：一支影片加密送給 Mini（Mini 用 ffprobe 核對後放進專案的影片資料夾，回覆收到或原因）。"""
+    opts, pos, i = {"--name": None, "--note": ""}, [], 0
+    while i < len(args):
+        if args[i] in opts and i + 1 < len(args):
+            opts[args[i]], i = args[i + 1], i + 2
+        else:
+            pos, i = [*pos, args[i]], i + 1
+    if len(pos) != 2 or not PROJECT_RE.match(pos[0]):
+        print(__doc__, file=sys.stderr)
+        return 2
+    if code := tower.prereqs():
+        return code
+    project, path = pos[0], Path(pos[1])
+    name = opts["--name"] or path.name
+    if not MEDIA_NAME_RE.match(name):
+        print(f"tower: 檔名 {name[:100]!r} 不行：只收英數、. _ -，副檔名 .mp4 或 .webm（用 --name 另取）", file=sys.stderr)
+        return 2
+    try:
+        with open_regular_beneath(path.absolute().parent, Path(path.name)) as stream:
+            data = stream.read(MAX_MEDIA + 1)
+    except (OSError, ValueError):
+        print(f"tower: 讀不到 {path}（要是一般檔，不收符號連結）", file=sys.stderr)
+        return 2
+    if len(data) > MAX_MEDIA:
+        print(f"tower: {path.name} 超過 {MAX_MEDIA} bytes，Tower 單包放不下。{SHRINK}", file=sys.stderr)
+        return 1
+    header = {"kind": "media", "project": project, "name": name, "bytes": len(data), "note": opts["--note"][:500],
+              "host": tower.host_id(), "reply_to": reply_recipient(tower), "sent_at": tower.now().isoformat(timespec="seconds"),
+              "log_sha256": hashlib.sha256(data).hexdigest()}
+    try:
+        sealed = tower.seal(header, data)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        print(f"tower: 影片加密失敗：{error}", file=sys.stderr)
+        return 1
+    if len(sealed) > MAX_MEDIA_CIPHER:
+        print(f"tower: 加密後 {len(sealed)} bytes，超過 Tower 影片上限 {MAX_MEDIA_CIPHER}。{SHRINK}", file=sys.stderr)
+        return 1
+    code, text = tower.call("POST", "/v1/upload/media", sealed, timeout=600)
+    if code != 201:
+        hint = "（發版權沒綁在這把 key：影片只收綁了這個專案的那一把）" if b"release_key_not_bound" in text else ""
+        print(f"tower: 送不出去 HTTP {code} {text[:300]!r}{hint}", file=sys.stderr)
+        return 1
+    blob = json.loads(text)["id"]
+    tower.log(f"影片送出 {project} {name}（{len(data)} bytes）：{blob}")
+    print(f"tower: 已加密送出影片 {name}（{len(data)} bytes），編號 {blob}。")
+    print(f"下一步：Mini 約 10 分鐘內收；執行 `{sys.executable} {Path(tower.__file__).resolve()} replies --wait 8` 看「收到」或沒收的原因。")
+    return 0
+
+
 def verify_sig(tower, message: bytes, sig: bytes) -> bool:
     with tempfile.TemporaryDirectory(dir=tower.HOME) as tmp:
         Path(tmp, "key.pem").write_text(tower.MINI_SIGNING_KEY)
@@ -345,7 +409,7 @@ def replies(tower, args: list[str]) -> int:
     if code := tower.prereqs():
         return code
     if not (tower.HOME / "reply.key").exists():
-        print("tower: 這台還沒發過版，沒有回覆金鑰，也就沒有回覆。")
+        print("tower: 這台還沒發過版或送過影片，沒有回覆金鑰，也就沒有回覆。")
         return 0
     deadline, got = time.monotonic() + wait, 0
     keep = tower.HOME / "replies"
@@ -381,4 +445,4 @@ def replies(tower, args: list[str]) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit("用 tower.py publish／replies 呼叫這支")
+    sys.exit("用 tower.py publish／send-media／replies 呼叫這支")

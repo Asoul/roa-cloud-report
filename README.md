@@ -3,7 +3,7 @@
 給雲端服務（Claude Code 雲端 session、Codex、Gemini、任何能跑 Python 又能發 HTTPS 的服務）用的三支程式：
 
 - `tower.py`（agent 任務的流程在同目錄的 `tower_agent.py`）：一直「領任務 → 驗 Mini 的簽章 → 做 → 交成果 → 再領」，沒任務就照 Tower 說的秒數等一下再問，Tower 喊停才結束。任務有五類：`test`（跑測試）、`build`（建置）由程式照規則跑；`code`（寫程式）、`review`（審 PR）、`research`（查資料）交給 agent 做。
-- `release.py`：`tower.py publish`／`replies` 的發版與收回覆（原始碼與建置好的靜態網站加密送 Mini 審核與部署）。
+- `release.py`：`tower.py publish`／`send-media`／`replies` 的發版、送影片與收回覆（原始碼與建置好的靜態網站加密送 Mini 審核與部署；介紹影片加密送 Mini 核對後存放）。
 - `report.py`：Claude Code 的 Stop hook（`tower.py` 的 loop 也每 10 分鐘叫它一次），把這台 VM 上 `~/.claude/projects` 的 transcript 新增部分加密後送回（用量統計）。
 
 成果、提問、回報都加密給 Mini 的公鑰，快照加密給能領那張任務的服務公鑰，Tower 看不到明文；沒有 key 的請求會被拒絕。
@@ -59,12 +59,13 @@
 - `test`、`build`、快照的 git 指令和 `task-exec` 預設都在沙盒跑。Linux 用 bubblewrap（`/usr/bin/bwrap`，主機要准它建 namespace），macOS 用 sandbox-exec。沙盒啟動失敗就不執行指令。裡面沒有網路，只看得到這張任務的快照（可寫）、專用的 HOME 與暫存目錄、唯讀的系統工具目錄（`/usr`、`/bin`、`/sbin`、`/lib`、`/lib64`、`/opt/homebrew`，macOS 另有 `/System/Library`、`/System/Applications`、`/Applications`、`/Library/Developer`）和下列唯讀工具，看不到 runner 的家目錄和 key。其他依賴要隨快照提供或裝在系統工具目錄。指令不繼承 runner 的環境變數。`PATH` 預設為 `/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`，`LANG` 預設為 `C`。只有 `test`、`build` 的工作指令會再帶入任務 body 裡經過篩選的 `env`。
 - Linux 的 `test`、`build` 可在 Mini 簽過的 body 指定 `tools`。主機的 Python 須有 `tarfile.data_filter`。`tower.py` 在沙盒外用 HTTPS 下載，整份清單上限 1 GiB。每次轉址都檢查目的站，逐檔核對 SHA-256 才安裝。格式不對就拒收。下載或安裝失敗時不跑工作指令，在 log 寫原因，交回 `failed`（結束碼 70）。
   - `python` 最多一份，從 `github.com` 下載 python-build-standalone 的 `install_only` 包，轉址另准 `release-assets.githubusercontent.com`。`wheel` 只收 `files.pythonhosted.org`，須同時指定 `python`。直接解進該 Python 的 site-packages，`.data` 下只裝 `purelib`、`platlib`，不執行套件程式。
-  - 工具快取放在 `~/.roa-tower/tools/<清單雜湊>`，保留最近用過的 3 份，命中就免下載。快取唯讀掛到沙盒 `/opt/roa-tools`。有 Python 時，`/opt/roa-tools/python/bin` 排在任務自訂或預設 `PATH` 最前面。
+  - `go` 只從 `dl.google.com` 下載，`node` 只從 `nodejs.org` 下載，各最多一份，連同站轉址也拒收。請依 runner 架構選官方包，例如 x86-64 用 Go 的 `linux-amd64.tar.gz`、Node 的 `linux-x64.tar.gz`。包裡只能有一個頂層資料夾，分別要在包內的 bin 資料夾有 go、node 執行檔，解開後資料夾改名為 `go`、`node`。
+  - 工具快取放在 `~/.roa-tower/tools/<清單雜湊>`，保留最近用過的 3 份，命中就免下載。快取唯讀掛到沙盒 `/opt/roa-tools`。有 Python、Go、Node 時，`/opt/roa-tools/<python|go|node>/bin` 依序排在任務自訂或預設 `PATH` 最前面。
   - `deb` 只收 `archive.ubuntu.com` 和 `security.ubuntu.com`。即使沿用快取，也會重驗 deb 雜湊並查系統版本。缺少或版本不同才用 `dpkg -i` 裝進主機（需 root 或 `sudo -n` 權限），沙盒唯讀取用 `/usr`。
-- 要跑原生 Xcode 或模擬器的 macOS runner，將 `TOWER_JOB_USER` 設為專用的非管理員帳號。該帳號要有 Xcode 與 CoreSimulator，並准 runner 用 `sudo -n -u <該帳號>` 執行程式。該帳號不能提權，也不能讀 runner 的家目錄、key 和 proxy 的授權。設定後，所有 `test`、`build`（含快照的 git 指令、模擬器的建立、執行、刪除與讀取結果）都用這個帳號執行，沿用它的 HOME，不套 sandbox-exec，可連網。`task-exec` 仍用沙盒。沒設帳號就不做模擬器任務。
-- 一次性雲端 Mac 不用手動設。`install.sh`（`tower.py job-user`）和 loop 啟動時會自動建好任務帳號。一次性雲端 Mac 指在 VM 裡（`kern.hv_vmm_present` 是 1），而且設了 `ROA_DISPOSABLE_VM=1` 或是 Grok 的映像（runner 帳號 `lume`、主機名稱 `Grok-Build` 開頭）。
+- 要跑原生 Xcode 或模擬器的 macOS runner，將 `TOWER_JOB_USER` 設為專用的非管理員帳號。該帳號要有 Xcode 與 CoreSimulator，並准 runner 用 `sudo -n -u <該帳號>` 執行程式。該帳號不能提權，也不能讀 runner 的家目錄、key 和 proxy 的授權。設定後，所有 `test`、`build`（含快照的 git 指令、模擬器的建立、執行、刪除與讀取結果）都用這個帳號執行，沿用它的 HOME，不套 sandbox-exec，可連網。`task-exec` 仍用沙盒。沒有任務帳號時，`tower.py` 在下載快照前就拒收模擬器任務。
+- 一次性雲端 Mac 沒設 `TOWER_JOB_USER` 時，`install.sh`（`tower.py job-user`）和 loop 啟動時會嘗試建立並驗證任務帳號。一次性雲端 Mac 指在 VM 裡（`kern.hv_vmm_present` 是 1），而且設了 `ROA_DISPOSABLE_VM=1` 或是 Grok 的映像（runner 帳號 `lume`、主機名稱 `Grok-Build` 開頭）。
   - 建一個不能登入、不在 `admin` 群組的 `roatowerjob`，再用 `/etc/sudoers.d/roa-tower-job` 只准 runner 切到這個帳號。runner 的家目錄與 `~/.roa-tower` 會改成 0700。
-  - 接著用該帳號驗證：切得過去、讀不到 runner 的家目錄與 `~/.roa-tower`、不能提權、`xcodebuild` 能跑，CoreSimulator 有可用的 iOS runtime。
+  - runner 先用 `sudo` 切換到 `roatowerjob`，再由 `env -C` 進入該帳號的家目錄（0700）執行驗證。確認它讀不到 runner 的家目錄與 `~/.roa-tower`、不能提權、能跑 `xcodebuild`，且 CoreSimulator 有可用的 iOS runtime。
   - runner 在自己持有的 `/private/var/roa-tower-native`（0711）下解開快照。驗證通過後，Tower 在任務帳號的 Git 全域設定（預設 `~/.gitconfig`）寫入 `safe.directory=/private/var/roa-tower-native/*`，取代試跑用的 `/private/tmp/*`。即使 roa-checks 濾掉 `GIT_CONFIG_*`，Git 仍能讀取 runner 的快照。
-  - 全部通過才寫入 `~/.roa-tower/job-user`（0600，不跟符號連結）。設定失敗時會嘗試移除 `job-user` 和本次安裝的 `/etc/sudoers.d/roa-tower-job`，只寫 log，模擬器任務交回 Mini。
+  - 全部通過才寫入 `~/.roa-tower/job-user`（0600，不跟符號連結）。設定失敗時會記錄原因，並嘗試移除 `job-user` 和本次安裝的 `/etc/sudoers.d/roa-tower-job`。
   - 實體 Mac 不在 VM 裡，一律不建帳號、不改 sudo，也不讀 `job-user`。設了 `TOWER_JOB_USER` 的機器則照它設定的帳號跑。

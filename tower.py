@@ -14,8 +14,7 @@
   tower.py status   目前狀態與最近的紀錄
   tower.py job-user 一次性雲端 Mac（VM 裡，ROA_DISPOSABLE_VM=1 或 Grok 的映像）建任務帳號給模擬器、Xcode 用；loop 啟動時也會做
   tower.py ask      把 stdin 的一段文字加密送給 Mini（提問；Mini 收到後轉給人看，不會即時回）
-  tower.py publish <專案> <目錄> …、tower.py replies [--wait 分鐘]
-                    發版給 Mini（審過才存 GitHub、部署 Cloudflare）、看 Mini 的回覆；在 release.py（說明見那支檔頭）
+  tower.py publish <專案> <目錄> …、send-media <專案> <影片檔>、replies [--wait 分鐘]：發版、送影片、看 Mini 回覆（見 release.py）
 
 網址：環境變數 TOWER_URL，或 ~/.roa-tower/url（install.sh、enroll 寫的）。key 依序找：環境變數 TOWER_KEY（例如 Grok 的
 Runtime Secret，TOWER_KEY_ORIGIN 須固定為發 key 的 HTTPS 站）、~/.roa-tower/key（enroll 換來的，0600）；都沒有就靠雲端環境的 network secret 在 proxy 補 X-Inbox-Key（VM 裡看不到）。
@@ -384,8 +383,8 @@ def run_ci_test(task_id: str, lease: str, body: dict, attempt: int, lease_second
             or (artifacts is not None and not (isinstance(artifacts, list) and artifacts and all(safe_glob(x) for x in artifacts)))):
         raise Rejected("test／build 內容不對")
     job_user = security.native_user()
-    if body.get("sim") and not job_user:
-        raise OSError("原生模擬器工作需要設定獨立的 TOWER_JOB_USER")
+    if body.get("sim") and not job_user:  # 拒收後 sim-run 讓任務回原位排隊，免等租約逾時
+        raise Rejected("這台沒有任務帳號（TOWER_JOB_USER），不做模擬器任務")
     if job_user:
         work = security.native_workspace(job_user)
     else:
@@ -585,8 +584,9 @@ def host_id() -> str:
 
 
 def seal(header: dict, log_bytes: bytes) -> bytes:
-    plain = gzip.compress(RESULT_MAGIC + json.dumps(header).encode() + b"\n" + log_bytes, mtime=0)
-    done = subprocess.run(["age", "-r", AGE_RECIPIENT], input=plain, capture_output=True, timeout=120)
+    plain = RESULT_MAGIC + json.dumps(header).encode() + b"\n" + log_bytes
+    payload, timeout = (plain, 600) if header.get("kind") == "media" else (gzip.compress(plain, mtime=0), 120)
+    done = subprocess.run(["age", "-r", AGE_RECIPIENT], input=payload, capture_output=True, timeout=timeout)
     if done.returncode:
         raise OSError("age 加密失敗：" + done.stderr.decode(errors="replace")[:200])
     return done.stdout
@@ -898,9 +898,9 @@ if __name__ == "__main__":
         if rest[:1] == ["--minutes"] and len(rest) == 2 and re.fullmatch(r"\d+(\.\d+)?", rest[1]) and 0 < float(rest[1]) <= 600:
             sys.exit(hold(float(rest[1])))
         sys.exit(hold(9) if not rest else __doc__)
-    if sys.argv[1:2] in (["publish"], ["replies"]):  # 在同目錄的 release.py（檔頭已把這個目錄放進 sys.path）：install.sh 先裝好它才換 tower.py
+    if sys.argv[1:2] in (["publish"], ["send-media"], ["replies"]):  # 在同目錄的 release.py（檔頭已把這個目錄放進 sys.path）：install.sh 先裝好它才換 tower.py
         import release
-        sys.exit(getattr(release, sys.argv[1])(sys.modules[__name__], sys.argv[2:]))
+        sys.exit(getattr(release, sys.argv[1].replace("-", "_"))(sys.modules[__name__], sys.argv[2:]))
     commands = {"run": agent_run, "loop": loop, "once": lambda: loop(single=True), "status": show_status, "ask": ask,
                 "beat": lambda: agent().agent_beat(), "job-user": lambda: security.job_user()}
     if sys.argv[1:2] == ["task-exec"]:

@@ -4,7 +4,7 @@
 
 ## 這是什麼、可以不做
 
-- 只做一件事：把這台 `~/.claude/projects` 底下的對話紀錄（`.jsonl`，含子 agent）加密送給 Mini，Mini 用來算這個帳號的 token 用量。
+- 只做一件事：把這台 `~/.claude/projects` 底下的對話紀錄（`.jsonl`，含子 agent）加密送給 Mini，Mini 用來統計這個帳號的 token 用量和 Tower 等工作時的空轉次數。
 - **不領任何工作**：換到的 key 只能寫「對話紀錄」這一種資料，Tower 會拒絕它領任務、讀任何東西、發新的 token。
 - 內容是對話原文（訊息、工具呼叫和輸出），不只是數字。用 Mini 的 age 公鑰加密，Tower 只存密文，只有 Mini 的私鑰解得開。不上傳 key、token、環境變數或其他檔案。
 - 可以不做：這台的對話裡有不該離開這台的東西，或你的規則不准上傳對話紀錄，就不做，跟人說一聲。`{{TOWER_URL}}/install.sh`、`{{TOWER_URL}}/report.py` 可以先讀。

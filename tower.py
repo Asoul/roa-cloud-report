@@ -781,26 +781,16 @@ def agent():
     return tower_agent
 
 
-def hold(minutes: float) -> int:
-    """run --loop：安靜掛著最多 minutes 分鐘，背景 loop 死了就重開；手上或領得到 agent 任務就印說明結束（同 run），
-    否則結束只印一行摘要和下一步（省 agent 的 token）。"""
+def hold(minutes: float | None) -> int:
+    """run 與 run --loop 共用同一把領單鎖。只有前者（minutes 為 None）印進度。"""
     if code := prereqs():
         return code
     work = agent()
-    if not work.ensure_loop(quiet=True):
-        return 1
-    return work.hold(minutes)
+    return work.hold(minutes) if work.ensure_loop(quiet=minutes is not None) else 1
 
 
 def agent_run() -> int:
-    """給 agent：確定背景 loop 在跑；手上或領得到 agent 任務就印說明結束，否則看 WATCH_SECONDS 秒的進度（每分鐘再問一次 agent
-    任務），最後一行說下一步。"""
-    if code := prereqs():
-        return code
-    work = agent()
-    if not work.ensure_loop():
-        return 1
-    return work.watch()
+    return hold(None)
 
 
 def ask() -> int:
@@ -876,8 +866,10 @@ def enroll(args: list[str]) -> int:
           f"類型 {reply.get('kinds')}，到 {until}{'' if not reply.get('kinds') else '（快到期會自己續）'}。key 存在 {KEY_FILE}（0600），不要印出來。")
     if reply.get("kinds") and PLATFORM not in reply.get("platforms", []):  # 沒有 kinds：只回報的 key（/report），不領工作，送用量交給 report.py
         print(f"tower: 注意：這台是 {PLATFORM}，但 key 只准 {reply.get('platforms')}，領不到任務。", file=sys.stderr)
-    print(f"下一步：執行 `{sys.executable} {ME} run --loop`（timeout 600000），照它最後一行說的做。" if reply.get("kinds") else
-          f"這把 key 只回報用量、不領工作，不用執行 run。下一步：`{sys.executable} ~/.claude/cloud-inbox/report.py send`。")
+    if not reply.get("kinds"):
+        print(f"這把 key 只回報用量、不領工作，不用執行 run。下一步：`{sys.executable} ~/.claude/cloud-inbox/report.py send`。")
+    elif (ME.parent / "tower_agent.py").exists():
+        print(f"下一步：{agent().again()}。")
     return 0
 
 

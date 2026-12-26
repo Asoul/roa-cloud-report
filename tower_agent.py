@@ -43,6 +43,14 @@ TASK_RULES = """# Roa Tower 任務 {id}（{kind}，第 {attempt} 次）
 """
 
 
+def again() -> str:
+    """叫 agent 再等工作的那句。Claude Code 的背景指令結束會自己叫醒 agent，等的時候不動模型；別的 agent 只能掛在前景。"""
+    if os.environ.get("CLAUDECODE"):
+        return (f"用 Bash 工具的 run_in_background（timeout 7200000）執行 `{sys.executable} {T.ME} run --loop --minutes 110`，然後直接結束這一輪，"
+                "不要等它、不要設 /loop 或排程。收到完成通知後讀取輸出，照最後一行做")
+    return f"執行 `{sys.executable} {T.ME} run --loop`（timeout 600000），照它最後一行做"
+
+
 def agent_dir() -> Path:
     return T.HOME / "agent"
 
@@ -203,11 +211,11 @@ def agent_done(argv: list[str]) -> int:
         sys.exit("用法：tower.py done [--gave-up \"原因\"]")
     cur = agent_current()
     if not cur:
-        print("tower: 手上沒有 agent 任務。下一步：執行 run --loop")
+        print(f"tower: 手上沒有 agent 任務。下一步：{again()}。")
         return 1
     base = Path(cur["dir"])
     if cur.get("lost"):
-        print(f"tower: {cur['id']} 的租約沒了（{cur['lost']}），這張不用交了。下一步：執行 run --loop")
+        print(f"tower: {cur['id']} 的租約沒了（{cur['lost']}），這張不用交了。下一步：{again()}。")
         return finish_agent(cur, remember_it=False)
     header = {"task": cur["id"], "kind": cur["kind"], "status": "gave_up" if gave_up else "done", "sha": cur.get("sha"),
               "attempt": cur["attempt"], "host": T.host_id(), "seconds": round(time.time() - float(cur["claimed_at"]), 1),
@@ -254,10 +262,10 @@ def agent_done(argv: list[str]) -> int:
     except T.Unauthorized as e:
         return unauthorized(e)
     except T.LeaseLost as e:
-        print(f"tower: {e}，這張不用交了。下一步：執行 run --loop")
+        print(f"tower: {e}，這張不用交了。下一步：{again()}。")
         return finish_agent(cur, remember_it=False)
     T.log(f"agent 交了 {cur['id']}（{header['status']}，{len(payload)} bytes）")
-    print(f"tower: {cur['id']} 交了（{header['status']}）。下一步：再執行 `{sys.executable} {T.ME} run --loop`（timeout 600000）領下一張。")
+    print(f"tower: {cur['id']} 交了（{header['status']}）。下一步：{again()}。")
     return finish_agent(cur, remember_it=True)
 
 
@@ -274,7 +282,7 @@ def print_task(cur: dict) -> int:
     base = Path(cur["dir"])
     print(f"tower: 手上有一張 {cur['kind']} 任務 {cur['id']}。")
     print(f"說明：{base / 'TASK.md'}" + (f"；工作目錄：{cur['repo']}" if cur.get("repo") else ""))
-    print(f"下一步：讀 {base / 'TASK.md'} 照做，做完執行 `{sys.executable} {T.ME} done`，再執行 run --loop。")
+    print(f"下一步：讀 {base / 'TASK.md'} 照做，做完執行 `{sys.executable} {T.ME} done`，再照它最後一行做。")
     return 0
 
 
@@ -313,9 +321,6 @@ def ask(quiet: bool = False) -> tuple[int | None, float]:
 
 
 def watch() -> int:
-    """tower.py run 確定背景 loop 在跑之後的那一段（從 tower.py 搬來，檔案行數上限）。"""
-    if (code := in_hand()) is not None:
-        return code
     print(f"tower: 看進度最多 {T.WATCH_SECONDS // 60} 分鐘（指令工具的 timeout 請設 10 分鐘；被提早切斷也沒關係，背景照做）", flush=True)
     deadline, last, ask_at = time.monotonic() + T.WATCH_SECONDS, None, 0.0
     while time.monotonic() < deadline:
@@ -337,13 +342,23 @@ def watch() -> int:
             print(ENDED)
             return 0
         time.sleep(15)
-    print(f"下一步：再執行 `{sys.executable} {T.ME} run`，一直重複到這裡說可以結束為止（中間不用問人）。")
+    print(f"下一步：{again()}。")
     return 0
 
 
-def hold(minutes: float) -> int:
-    if (code := in_hand()) is not None:
-        return code
+def hold(minutes: float | None) -> int:
+    with (T.HOME / "run.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:  # 同時兩個會各領一張 agent 任務，後一張蓋掉前一張
+            print("tower: 已經有一個 run 或 run --loop 在等工作，讓原指令繼續，這一輪可以結束。")
+            return 0
+        if (code := in_hand()) is not None:
+            return code
+        return watch() if minutes is None else wait_work(minutes)
+
+
+def wait_work(minutes: float) -> int:
     began, deadline, ask_at = T.read_json(T.STATUS).get("done", 0), time.monotonic() + minutes * 60, 0.0
     while True:
         status = T.read_json(T.STATUS)
@@ -365,7 +380,7 @@ def hold(minutes: float) -> int:
     done = int(status.get("done", 0))
     error = f"｜錯誤（會自己重試）：{str(status.get('error'))[:120]}" if status.get("state") == "error" else ""
     print(f"tower: {minutes:g} 分鐘內做完 {done - int(began)} 張（共 {done}）｜{status.get('state')}｜目前 {status.get('task') or '-'}{error}")
-    print(f"下一步：再執行 `{sys.executable} {T.ME} run --loop`（timeout 600000），中間不用說話、不用問人。")
+    print(f"下一步：{again()}。中間不用說話、不用問人。")
     return 0
 
 

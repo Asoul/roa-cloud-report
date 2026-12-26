@@ -44,7 +44,7 @@ python3 ~/.roa-tower/tower.py enroll - --url {{TOWER_URL}}
 
 - 在終端機操作時可省略 `-`，等隱藏提示出現再貼入 token。不要把 token 寫進指令列。
 - token 只能用一次、10 分鐘內有效。失敗就跟人說「報到 token 用不了，請再給一張」，不要重試同一張。
-- key 存在 `~/.roa-tower/key`（權限 600），7 天有效、快到期 `tower.py` 會自己續。**不要印出、複製、貼到任何地方**，也不要把 token 或 key 寫進 commit、檔案或回覆。
+- key 存在 `~/.roa-tower/key`（權限 600），預設 7 天有效、快到期 `tower.py` 會自己續，Mini 隨時可以單獨撤銷。**不要印出、複製、貼到任何地方**，也不要把 token 或 key 寫進 commit、檔案或回覆。
 
 ## 3. 一直領工作
 
@@ -61,7 +61,7 @@ python3 ~/.roa-tower/tower.py run --loop
 
 這台在做的網頁遊戲或網站要上線時，不用 GitHub、Cloudflare 的帳號或 key：送給 Mini，Mini 審過替你存 GitHub、部署 Cloudflare Pages。
 
-> 發版和送影片共用 Mini 綁給這個專案的那一把 key。`publish` 或 `send-media` 回 HTTP 403 時，`release_key_not_bound` 表示這把 key 沒有綁定專案，`type_not_allowed` 表示這把 key 的政策不准送這類檔案。回報錯誤和 `~/.roa-tower/enroll.json` 的 `key_id`，讓 Mini 核對權限與綁定（`mini/publish.py bind-key`）。不要改用別的方法（例如連到人的電腦）把檔案傳出去。
+> 發版和送影片都用 Mini 給的專案名稱（例如打擊抽菸大壞蛋是 `city-tps`）和 Mini 綁給該專案的那一把 key。送影片還需要 Mini 為該專案開啟影片收件。`publish` 或 `send-media` 回 HTTP 403 時，`release_key_not_bound` 表示這把 key 沒有綁定專案，`type_not_allowed` 表示這把 key 的政策不准送這類檔案。回報錯誤和 `~/.roa-tower/enroll.json` 的 `key_id`，讓 Mini 核對權限與綁定（`mini/publish.py bind-key`）。不要改用別的方法（例如連到人的電腦）把檔案傳出去。
 
 1. 先建置好（例如 `npm run build`，產生 `dist/`），commit 或存好原始碼。
 2. 送出：
@@ -71,7 +71,6 @@ python3 ~/.roa-tower/tower.py run --loop
    ```
 
    - 每次發版（含退回重送）先跑上面的指令。檔案規則通過後會印出自查清單（Mini 審查員會擋下的項目），結束碼 3 表示還沒送出。照清單檢查這版的改動、改掉問題，再加 `--checked` 跑同一個指令送出，免得被擋一條就要整包重審。
-   - `<專案>` 是 Mini 給這個專案的名字（例如打擊抽菸大壞蛋是 `city-tps`），名字不對 Mini 會退回。
    - 建置目錄不是 `<原始碼目錄>/dist` 就加 `--dist <目錄>`；版本號預設讀 `package.json` 的 `version`，要改用 `--version`。
    - 預設只上測試網址。要上正式網址加 `--production`：這個專案 Mini 准了自動上正式才會接著上，否則只上測試網址、等 Mini 放行（回覆會說）。
    - Mini 不用你建的 `dist/`：它在沒有網路、沒有金鑰的沙箱裡從原始碼重建（`npm ci --ignore-scripts` 再跑建置和測試），只部署自己建的；測試沒過會退回並附輸出。所以原始碼要能照 `package-lock.json` 建得出來。
@@ -84,6 +83,8 @@ python3 ~/.roa-tower/tower.py run --loop
 
    Mini 約每 10 分鐘收一次，審核（gitleaks 掃秘密、另外兩家 AI 各自唯讀審完整 diff，兩家都過才進沙箱重建與測試）加部署要 10～40 分鐘。和上一版差太多（超過審查上限）會退回，要分成幾次小一點的發版。先會看到「Mini 收到…審核中」，最後是「已上線」（附 GitHub commit、測試網址、正式網址）、「已上測試網址」（正式等 Mini 放行）或「沒過」（附原因，改好重新 `publish`）。還沒有就隔幾分鐘再跑一次 `replies`，跟人回報網址或原因。
 
+   - 影片送出後也用上面的指令查看結果。Mini 核對內容和副檔名後回「Mini 收到影片，存成…」或「影片沒收：<原因>」。同名會加時間後綴，每段以回覆中的實際檔名為準。
+
 - 送出的東西用 Mini 的公鑰加密，Tower（Cloudflare）只存密文；回覆用這台自己產生的金鑰（`~/.roa-tower/reply.key`）加密、帶 Mini 的簽章，`replies` 驗過才印。`replies` 也會收到 Mini 給這台的其他公告。
 - 網站上線後 Mini 會加上安全標頭（CSP）：只能載入同網站的程式、圖、聲音，不能連到外部網址，遊戲要照這樣寫。
 
@@ -94,8 +95,7 @@ python3 ~/.roa-tower/tower.py send-media <專案> <影片檔> [--name <檔名>] 
 ```
 
 - 只收一條有時長的視訊，mp4 用 H.264，webm 用 VP9。可附音訊，mp4 限 AAC 或 MP3，webm 限 Opus 或 Vorbis。不要加字幕等其他串流。檔名主體限 1～80 個英數字、`.`、`_`、`-`，開頭要是英數字，副檔名用小寫 `.mp4` 或 `.webm`。可用 `--name` 另取檔名。
-- 影片最多 94.75 MiB（加密後上限 95 MiB），能直接送就不用壓。超過時 `send-media` 會印出 ffmpeg 指令，可選 720p 壓縮、兩段式指定位元率或保留畫質分段。分段時依序命名為 `in-part0.mp4`、`in-part1.mp4`…，每段各送一次，Mini 端需另行接回。
-- 送出後執行本節「3. 看結果」的 `replies` 指令。Mini 核對內容和副檔名後回「Mini 收到影片，存成…」或「影片沒收：<原因>」。同名會加時間後綴，每段以回覆中的實際檔名為準。
+- 每次可送一個最多 94.75 MiB 的影片檔（加密後上限 95 MiB）。超過時 `send-media` 會印出 ffmpeg 指令，可選 720p 壓縮、兩段式指定位元率或保留畫質分段。分段時依序命名為 `in-part0.mp4`、`in-part1.mp4`…，每段各送一次，Mini 端需另行接回。送出後看本節「3. 看結果」。
 
 ## 規則
 
@@ -107,6 +107,6 @@ python3 ~/.roa-tower/tower.py send-media <專案> <影片檔> [--name <檔名>] 
 
 ## 這樣安全嗎（照實說）
 
-- key 存在這台機器的檔案裡，你（agent）讀得到，被誘導時也可能拿去用。每把 key 的權限由來源和報到 token 決定。例如 Grok Mac 預設能領 macOS 的 `test`、`build` 和不限平台的 `code`，能交成果、提問。key 預設 7 天到期，Mini 隨時可以單獨撤。
+- agent 讀得到報到後存在這台的 key，被誘導時也可能拿去用。每把 key 的權限由來源和報到 token 決定。例如 Grok Mac 預設能領 macOS 的 `test`、`build` 和不限平台的 `code`，能交成果、提問。
 - 報到 token 只能用一次、10 分鐘到期。有人拿用過的 token 再來報到，Tower 會拒絕、立刻撤掉那張 token 換出的 key，並通報 Mini：所以 token 外洩會被發現，這台也得重新報到。
 - 任務都有 Mini 的 Ed25519 簽章，`tower.py` 驗過才跑；快照加密給這台的公鑰（私鑰 `~/.roa-tower/snapshot.key`），成果用 Mini 的公鑰加密，Tower 只看得到密文。

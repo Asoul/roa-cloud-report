@@ -68,36 +68,27 @@ def save_current(cur: dict | None) -> None:
 
 
 def claim_agent() -> dict:
-    """鎖住同一個工作目錄的領件流程，避免覆蓋手上未交的任務。"""
-    directory = agent_dir()
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    directory.chmod(0o700)
-    with (directory / "claim.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        if current := agent_current():
-            if not current.get("lost"):
-                return {"task": current, "stop": False, "wait": 0, "did": None}
-            finish_agent(current, remember_it=False)
-        reply, task = T.claim(T.AGENT_KINDS)
-        if not task:
-            return {"task": None, "stop": bool(reply.get("stop")), "wait": reply.get("wait", 60), "did": None}
-        task_id, lease, nonce = task["id"], task["lease"], None
-        T.log(f"agent 領到 {task_id}（第 {task.get('attempt')} 次）")
-        try:
-            head, body = T.verify(task_id, str(task.get("envelope")), str(reply.get("account") or ""), T.AGENT_KINDS)
-            nonce = head["nonce"]
-            cur = prepare_agent(task_id, lease, head, body, int(task.get("attempt") or 1), float(task.get("lease_seconds") or 300))
-            return {"task": cur, "stop": False, "wait": 0, "did": None}
-        except T.Rejected as e:
-            T.log(f"拒收 {task_id}：{e}")
-            T.with_suppress(lambda: T.call_json("POST", f"/v1/tasks/{task_id}/reject", {"reason": str(e)}, lease))
-            if nonce:
-                T.remember(nonce)
-            shutil.rmtree(directory / task_id, ignore_errors=True)
-            return {"task": None, "stop": False, "wait": 0, "did": f"{task_id} 拒收：{e}"}
-        except T.LeaseLost as e:
-            shutil.rmtree(directory / task_id, ignore_errors=True)
-            return {"task": None, "stop": False, "wait": 0, "did": f"{task_id} 放棄：{e}"}
+    """領一張 agent 任務並準備好工作目錄：{"task": current 或 None, "stop", "wait", "did"}。"""
+    reply, task = T.claim(T.AGENT_KINDS)
+    if not task:
+        return {"task": None, "stop": bool(reply.get("stop")), "wait": reply.get("wait", 60), "did": None}
+    task_id, lease, nonce = task["id"], task["lease"], None
+    T.log(f"agent 領到 {task_id}（第 {task.get('attempt')} 次）")
+    try:
+        head, body = T.verify(task_id, str(task.get("envelope")), str(reply.get("account") or ""), T.AGENT_KINDS)
+        nonce = head["nonce"]
+        cur = prepare_agent(task_id, lease, head, body, int(task.get("attempt") or 1), float(task.get("lease_seconds") or 300))
+        return {"task": cur, "stop": False, "wait": 0, "did": None}
+    except T.Rejected as e:
+        T.log(f"拒收 {task_id}：{e}")
+        T.with_suppress(lambda: T.call_json("POST", f"/v1/tasks/{task_id}/reject", {"reason": str(e)}, lease))
+        if nonce:
+            T.remember(nonce)
+        shutil.rmtree(agent_dir() / task_id, ignore_errors=True)
+        return {"task": None, "stop": False, "wait": 0, "did": f"{task_id} 拒收：{e}"}
+    except T.LeaseLost as e:
+        shutil.rmtree(agent_dir() / task_id, ignore_errors=True)
+        return {"task": None, "stop": False, "wait": 0, "did": f"{task_id} 放棄：{e}"}
 
 
 def prepare_agent(task_id: str, lease: str, head: dict, body: dict, attempt: int, lease_seconds: float) -> dict:
@@ -105,6 +96,8 @@ def prepare_agent(task_id: str, lease: str, head: dict, body: dict, attempt: int
     if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 200_000 or not (schema is None or isinstance(schema, dict)):
         raise T.Rejected(f"{kind} 內容不對")
     base = agent_dir() / task_id
+    base.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    base.parent.chmod(0o700)
     shutil.rmtree(base, ignore_errors=True)
     base.mkdir(mode=0o700)
     repo_dir, where = None, f"這張不需要程式，答案寫進 `{base / 'report.md'}`。"
@@ -135,6 +128,7 @@ def prepare_agent(task_id: str, lease: str, head: dict, body: dict, attempt: int
            "repo": str(repo_dir) if repo_dir else None, "sha": body.get("sha"), "schema": schema is not None,
            "claimed_at": time.time(), "lease_seconds": lease_seconds}
     save_current(cur)
+    start_beat()
     T.write_status(agent_task=task_id)
     return cur
 
@@ -277,7 +271,6 @@ def finish_agent(cur: dict, remember_it: bool) -> int:
 
 
 def print_task(cur: dict) -> int:
-    start_beat()  # 原有續租程序持有任務鎖時，新程序會自行結束。
     base = Path(cur["dir"])
     print(f"tower: 手上有一張 {cur['kind']} 任務 {cur['id']}。")
     print(f"說明：{base / 'TASK.md'}" + (f"；工作目錄：{cur['repo']}" if cur.get("repo") else ""))
@@ -286,10 +279,12 @@ def print_task(cur: dict) -> int:
 
 
 def in_hand() -> int | None:
-    """只顯示有效的任務。失效任務由取得領件鎖的程序清掉。"""
+    """手上有 agent 任務就印說明（結束碼 0）；租約沒了的那張收掉。沒有回 None。"""
     cur = agent_current()
     if cur and not cur.get("lost"):
         return print_task(cur)
+    if cur:
+        finish_agent(cur, remember_it=False)
     return None
 
 

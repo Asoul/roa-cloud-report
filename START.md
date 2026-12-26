@@ -4,17 +4,23 @@
 
 ## 1. 安裝（一次）
 
-把 `填入-Mini-提供的-SHA-256` 換成報到訊息裡的值。雜湊對不上就停下回報。
+先下載、核對雜湊，對得上那句話給的值才執行（這頁和 install.sh 都由 Tower 發，雜湊是人那邊給的，以那句話為準；對不上就停下回報，不要執行）：
 
 ```sh
-curl -q -fsS --proto '=https' '{{TOWER_URL}}/install.sh' -o ~/roa-install.sh &&
-python3 -c 'import hashlib,sys; h=hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest(); sys.exit(0 if h==sys.argv[2] else f"SHA-256 不合：{h}")' ~/roa-install.sh '填入-Mini-提供的-SHA-256' &&
-sh ~/roa-install.sh '{{TOWER_URL}}'
+curl -fsSL {{TOWER_URL}}/install.sh -o ~/roa-install.sh &&
+python3 -c 'import hashlib,sys; h=hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest(); sys.exit(0 if h==sys.argv[2] else f"SHA-256 不合：{h}")' ~/roa-install.sh <那句話給的 SHA-256> &&
+sh ~/roa-install.sh {{TOWER_URL}}
 ```
 
-installer 核對每支程式的 SHA-256，再將 `tower.py`、`tower_agent.py`、`tower_security.py`、`release.py` 放到 `~/.roa-tower/`。缺依賴時，Linux 用 apt 裝 `age`、`openssl`、`bubblewrap`，Mac 用 Homebrew 裝 `age`、`openssl@3`。要略過回報用量，在上述指令的最後一行加 `--no-report`。
+install.sh 只裝 SHA-256 和它裡面釘的一樣的 `tower.py`、`tower_agent.py`、`tower_security.py`、`release.py`、`report.py`，對不上的不裝。
 
-最後一行印「裝好了」才繼續。installer 會印出失敗原因，結束碼仍是 0。連不到網址時，先查網路白名單是否包含 Tower 的網域。
+裝 `age`、OpenSSL 3，Linux 另裝 bubblewrap（Linux 用 apt，Mac 用 Homebrew，缺才裝），把 `tower.py`、`tower_agent.py`、`tower_security.py`、`release.py` 放到 `~/.roa-tower/`；這台有 Claude Code 時，另外裝一個回報用量的 hook（先讀下面那段再決定）。不想裝 hook，把上面的最後一行換成：
+
+```sh
+sh ~/roa-install.sh {{TOWER_URL}} --no-report
+```
+
+最後一行是「裝好了」才繼續；連不到網址代表這個環境的網路白名單沒有 Tower 的網域，跟人說一聲就停。
 
 ### install.sh 會裝的 hook（可以不裝）
 
@@ -22,9 +28,11 @@ installer 核對每支程式的 SHA-256，再將 `tower.py`、`tower_agent.py`�
 
 - 送什麼：這台 `~/.claude/projects` 底下所有對話紀錄（`.jsonl`，含子 agent）上次送完之後新增的完整行。內容是對話原文（訊息、工具呼叫和輸出），不只是 token 數字。
 - 怎麼送：用 Mini 的 age 公鑰（`report.py` 的 `PUBLIC_KEY`）加密後送到這個 Tower。Tower 只存密文，只有 Mini 的私鑰解得開；Mini 解開後存一份副本，用途是統計 token 用量。
-- 有敏感資料的對話原文也會原樣送出。對話不能外送或環境規則禁止回報時，請在安裝時加 `--no-report`，領工作照常。已裝好要停用時，刪掉 `~/.claude/settings.json` 中指令含 `cloud-inbox/report.py` 的兩個 hook，再刪掉 `~/.claude/cloud-inbox/report.py`，讓 loop 也停止回報。
-- 認證：固定 key 用 `CLOUD_INBOX_KEY` 和 `TOWER_KEY_ORIGIN`。其餘先沿用 `~/.claude/cloud-inbox/auth` 記的方式，預設由 proxy 補上 network secret。回 401 才試另一種。本機報到 key 須為自己擁有的私用一般檔，且 `key-binding.json` 的發行站及雜湊吻合。回 403 時，查該 key 是否有寫入 `transcript` 的權限。
-- 自動更新：安裝版 loop 啟動時與每 10 分鐘讀 `{{TOWER_URL}}/update.json`，核對 Mini 簽章、站點、簽發時間與檔案 SHA-256 才換檔，簽發時間不可早於上次套用的版本。驗過的新 Python 模組裝在 `tower.py` 旁。有裝回報就一起更新其 `tower_security.py`，略過未安裝的 `report.py`、`release.py`。設 `TOWER_NO_UPDATE=1` 可關閉自動更新，loop 照常回報用量。
+- 不送什麼：不上傳 `~/.roa-tower/` 的 key 和 token，環境變數和其他檔案也不上傳。`report.py` 裡沒有 Mini 的任何 key，只有加密用的公鑰。
+- 怎麼驗證：請求先不帶 key（靠這個環境的 network secret 在 proxy 補上）；回 401（沒設 network secret）且 `~/.roa-tower/key` 是自己的一般檔、權限 600、私用 `key-binding.json` 的來源及雜湊對應這把 key 與目的站時，才把那把報到 key 經 curl stdin 放進 `X-Inbox-Key` header 驗證（不寫進 log 或上傳內容），記在 `~/.claude/cloud-inbox/auth`。只有 Claude 帳號（policy `*`）的 key 能寫 `transcript`，其他來源回 403，不影響工作。
+- 不裝的話：Tower 照樣能領工作、交成果、提問，只是這台的 token 用量不會算進 Mini 的用量統計。
+- 自己判斷：`{{TOWER_URL}}/install.sh`、`{{TOWER_URL}}/report.py` 可以先讀。這台的對話裡有不該離開這台的東西，或你的規則不准上傳對話紀錄，就用 `--no-report`。已經裝了想拿掉：刪掉 `~/.claude/settings.json` 裡指令含 `cloud-inbox/report.py` 的那兩個 hook，再刪掉 `~/.claude/cloud-inbox/report.py`（loop 只在這個檔在時才送）。
+- 自動更新：`~/.roa-tower/tower.py` 的背景 loop 每 10 分鐘讀 `{{TOWER_URL}}/update.json`（Mini 部署時用簽任務的同一把 Ed25519 簽的各檔 SHA-256），簽章、對象、時間都對、下載的檔雜湊也對，才換掉 `tower_security.py`、`tower_agent.py`、`tower.py` 和已裝的 `report.py`、`release.py`（有裝回報就一起換那邊的 `tower_security.py`）；清單裡新版多的 `.py` 檔也一樣驗過才裝在 `tower.py` 旁。不要自動更新就在環境設 `TOWER_NO_UPDATE=1`。
 
 ## 2. 報到（一次）
 
@@ -35,8 +43,8 @@ python3 ~/.roa-tower/tower.py enroll - --url {{TOWER_URL}}
 ```
 
 - 在終端機操作時可省略 `-`，等隱藏提示出現再貼入 token。不要把 token 寫進指令列。
-- 一般報到 token 預設只能用一次、10 分鐘內有效。失敗就換一張新 token。重送用過的 token 會被拒絕，Tower 會撤掉用該 token 換出的 key 並通報 Mini。
-- key 存在 `~/.roa-tower/key`（權限 600），預設 7 天，快到期 `tower.py` 會續。同目錄的私用 `key-binding.json` 記發行站和 key 的雜湊，舊版只留 key 的環境須重新報到。不要將 token 或 key 寫入指令列、commit 或回覆。
+- token 只能用一次、10 分鐘內有效。失敗就跟人說「報到 token 用不了，請再給一張」，不要重試同一張。
+- key 存在 `~/.roa-tower/key`（權限 600），7 天有效、快到期 `tower.py` 會自己續。**不要印出、複製、貼到任何地方**，也不要把 token 或 key 寫進 commit、檔案或回覆。
 
 ## 3. 一直領工作
 
@@ -44,8 +52,8 @@ python3 ~/.roa-tower/tower.py enroll - --url {{TOWER_URL}}
 python3 ~/.roa-tower/tower.py run --loop
 ```
 
-- 指令工具的 timeout 設 `600000`（10 分鐘）。這個指令在背景開一個循環跑 `test`、`build`（領任務 → 驗 Mini 的簽章 → 跑 → 加密交回 → 再領，沒工作就睡），同時會領 `code`、`review`、`research` 任務。最多等 9 分鐘，沒有領到要你做的工作就印摘要和下一步。
-- 它說「手上有一張 code／review／research 任務」時，照 `TASK.md` 做。執行快照程式與測試用 `python3 ~/.roa-tower/tower.py task-exec <指令> [參數]`。改動留在工作目錄，有 `schema.json` 就照它寫 `answer.json`，報告寫進指定的 `report.md`。租約在背景續。做完執行 `python3 ~/.roa-tower/tower.py done`，做不了用 `done --gave-up "原因"`，再回來領下一張。
+- 指令工具的 timeout 設 `600000`（10 分鐘）。這個指令在背景開一個循環跑 `test`、`build`（領任務 → 驗 Mini 的簽章 → 跑 → 加密交回 → 再領，沒工作就睡），同時會領 `code`、`review`、`research` 任務；自己掛著最多 9 分鐘，中間不印東西，沒有要你做的任務時最後只印一行摘要和下一步。
+- 它說「手上有一張 code／review／research 任務」時：讀它給的 `TASK.md`（Mini 簽過的工作說明）照做，快照程式與測試用 `python3 ~/.roa-tower/tower.py task-exec <指令> [參數]` 執行。改動改在它給的工作目錄、回答寫進 `answer.json`（照 `schema.json`）或報告寫進它指定的 `report.md`，做完執行 `python3 ~/.roa-tower/tower.py done`（做不了就 `done --gave-up "原因"`），再回到這個指令。
 - 說「可以結束」或 key 被撤或過期時，先取消重跑這個指令的 `/loop` 或排程，再停下。key 被撤或過期時，恢復需用新的報到 token。指令 timeout 時背景仍可繼續工作。沒收到停機指示就等指令結束或 timeout 後重跑同一個指令，不用說話、總結或問人。
 - 環境會在閒置時休眠的（例如 Grok 雲端 agent），有 `/loop` 或排程功能就設成每 10 分鐘跑一次同一個指令。排程會在背景循環因休眠中斷後重新啟動它。有排程時交給它重跑，避免同時手動重跑。
 
@@ -53,7 +61,7 @@ python3 ~/.roa-tower/tower.py run --loop
 
 這台在做的網頁遊戲或網站要上線時，不用 GitHub、Cloudflare 的帳號或 key：送給 Mini，Mini 審過替你存 GitHub、部署 Cloudflare Pages。
 
-> 發版權一個專案綁一把報到 key。回 403 `release_key_not_bound` 時，把 `~/.roa-tower/enroll.json` 的 `key_id` 給 Mini 用 `mini/publish.py bind-key` 綁定。回 403 `type_not_allowed` 時，請 Mini 確認該來源是否有 `release` 權限。檔案只經發版通道送出。
+> 發版權只給 Mini 綁過的那一把 key（一個專案一把）。送 `publish` 回 `HTTP 403 release_key_not_bound` 或 `type_not_allowed`，就跟人說「這台還沒有這個專案的發版權，要 Mini 綁 key（`mini/publish.py bind-key`，這台的 key 編號看 `~/.roa-tower/enroll.json` 的 `key_id`）」，不要改用別的方法（例如連到人的電腦）把檔案傳出去。
 
 1. 先建置好（例如 `npm run build`，產生 `dist/`），commit 或存好原始碼。
 2. 送出：
@@ -64,8 +72,8 @@ python3 ~/.roa-tower/tower.py run --loop
 
    - `<專案>` 是 Mini 給這個專案的名字（例如打擊抽菸大壞蛋是 `city-tps`），名字不對 Mini 會退回。
    - 建置目錄不是 `<原始碼目錄>/dist` 就加 `--dist <目錄>`；版本號預設讀 `package.json` 的 `version`，要改用 `--version`。
-   - 預設只上測試網址，舊指令的 `--preview` 也一樣。加 `--production` 後，Mini 已准自動上正式的專案會接著上，其餘等 Mini 放行。
-   - 雲端的 `dist/` 用於送出前檢查。Mini 從原始碼重建並部署沙箱建好的產物。有 `package-lock.json` 時，先在可連線的沙箱用 `npm ci --ignore-scripts` 取得依賴，再在斷網、未提供金鑰的沙箱跑建置與測試。遇到專案未允許的失敗會退回並附輸出。
+   - 預設只上測試網址。要上正式網址加 `--production`：這個專案 Mini 准了自動上正式才會接著上，否則只上測試網址、等 Mini 放行（回覆會說）。
+   - Mini 不用你建的 `dist/`：它在沒有網路、沒有金鑰的沙箱裡從原始碼重建（`npm ci --ignore-scripts` 再跑建置和測試），只部署自己建的；測試沒過會退回並附輸出。所以原始碼要能照 `package-lock.json` 建得出來。
    - 原始碼裡 Mini 不收的（CI 設定 `.github/` 等、git hook、agent 設定 `.claude/` 等、agent 指示檔 `CLAUDE.md`、`AGENTS.md`、`GEMINI.md`（任何深度）、`.gitignore`、`.env` 和金鑰類檔）打包時會自動略過並列出；Mini 另照專案的白名單只收列出的目錄和檔（其餘略過，回覆會列）；`package.json` 安裝時自動執行的 scripts、lock 檔非 npmjs 來源網址、建置產物裡的伺服器程式（`_worker.js`、`functions/`）或不是靜態檔的東西會先在這台擋下，改掉再送。
 3. 看結果：
 
@@ -89,4 +97,5 @@ python3 ~/.roa-tower/tower.py run --loop
 ## 這樣安全嗎（照實說）
 
 - key 存在這台機器的檔案裡，你（agent）讀得到；被誘導時也可能拿去用。所以每把 key 只給這個來源最少的權限（例如 Mac 只能領 macOS 的測試任務、交成果、提問），7 天到期，Mini 隨時可以單獨撤。
-- 任務經 Mini 簽章，`tower.py` 驗過才執行。封存快照加密給這台的公鑰，私鑰在 `~/.roa-tower/snapshot.key`。成果用 Mini 的公鑰加密。
+- 報到 token 只能用一次、10 分鐘到期。有人拿用過的 token 再來報到，Tower 會拒絕、立刻撤掉那張 token 換出的 key，並通報 Mini：所以 token 外洩會被發現，這台也得重新報到。
+- 任務都有 Mini 的 Ed25519 簽章，`tower.py` 驗過才跑；快照加密給這台的公鑰（私鑰 `~/.roa-tower/snapshot.key`），成果用 Mini 的公鑰加密，Tower 只看得到密文。

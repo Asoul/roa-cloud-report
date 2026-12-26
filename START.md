@@ -84,7 +84,7 @@ python3 ~/.roa-tower/tower.py enroll - --url {{TOWER_URL}}
    影片也在這裡看結果。Mini 核對內容和副檔名後回「Mini 收到影片，存成…」或「影片沒收：<原因>」。同名會加時間後綴，每段以回覆中的實際檔名為準。
 
 - 送出的東西用 Mini 的公鑰加密，Tower（Cloudflare）只存密文；回覆用這台自己產生的金鑰（`~/.roa-tower/reply.key`）加密、帶 Mini 的簽章，`replies` 驗過才印。`replies` 也會收到 Mini 給這台的其他公告。
-- 網站上線後 Mini 會加上安全標頭（CSP）：只能載入同網站的程式、圖、聲音，不能連到外部網址，遊戲要照這樣寫。
+- 遊戲的程式、圖、聲音和連線都要用同站網址。Mini 的 CSP 也會按內容雜湊放行 `index.html` 的內嵌 `<script>`。只有設定 GA 的正式站會另放行 Mini 插入的 GA4 所需網域。
 
 ### 送影片（介紹影片、錄的畫面）
 

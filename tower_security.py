@@ -466,11 +466,16 @@ def is_native_workspace(work: Path) -> bool:
 
 TOOLS_MOUNT = "/opt/roa-tools"  # body.tools 在沙盒裡的位置（唯讀）；python、go、node 的 bin 排在 PATH 最前面
 TOOL_HOSTS = {"python": {"github.com"}, "wheel": {"files.pythonhosted.org"}, "go": {"proxy.golang.org"}, "node": {"nodejs.org"},
-              "deb": {"archive.ubuntu.com", "security.ubuntu.com"}}
+              "gomod": {"proxy.golang.org"}, "deb": {"archive.ubuntu.com", "security.ubuntu.com"}}
+# GOPROXY 的大寫字母編成 ! 加小寫字母，模組各段與版本都不能以點開頭。
+GOMOD_URL = re.compile(r"https://proxy\.golang\.org/(?:(?!\.)(?:[a-z0-9~_.-]|![a-z])+/)+@v/(?!\.)(?:[a-z0-9~_.+-]|![a-z])+\.(?:zip|mod)")
+ORDER = tuple(TOOL_HOSTS)
 RUNTIMES = ("python", "go", "node")  # 各最多一份，裝在 <工具目錄>/<類型>
 PYTHON_REDIRECT_HOSTS = TOOL_HOSTS["python"] | {"release-assets.githubusercontent.com"}
 GO_REDIRECT_HOSTS = {"storage.googleapis.com"}  # proxy.golang.org 的大檔轉到 GCS 的簽名網址
-TOOL_BYTES, TOOLSETS_KEPT = 1 << 30, 3  # 一份工具下載總量上限；留最近用過的幾份
+TOOL_BYTES, TOOLSETS_KEPT = 1 << 30, 3  # 每份清單含快取命中的檔案，保留最近用過的幾份
+TOOL_ITEMS, GOMOD_ITEMS = 64, 448  # 項數上限：gomod 以外、gomod
+FILES_KEPT = 3 << 30  # 下載檔的內容定址快取（<工具>/files/<sha256>）：換工具清單（例如換 repo 的 gomod）不用重下 runtime
 
 
 def _tool_url_allowed(url: str, hosts: set[str]) -> bool:
@@ -482,23 +487,29 @@ def tool_list(tools) -> list[dict]:
     """body.tools（Mini 簽過）：[{kind, url, sha256}]，各類只收固定的 HTTPS 站，python、go、node 各最多一個，wheel 要有 python。"""
     if sys.platform != "linux":
         raise ValueError("tools 只在 Linux 準備")
-    if not isinstance(tools, list) or not 0 < len(tools) <= 64:
-        raise ValueError("tools 要是 1–64 項的清單")
+    if not isinstance(tools, list) or not tools:
+        raise ValueError("tools 要是非空的清單")
     for item in tools:
         if (not isinstance(item, dict) or set(item) != {"kind", "url", "sha256"}
                 or not all(isinstance(value, str) for value in item.values())
                 or item["kind"] not in TOOL_HOSTS or not _tool_url_allowed(item["url"], TOOL_HOSTS[item["kind"]])
+                or (item["kind"] == "gomod" and not GOMOD_URL.fullmatch(item["url"]))
                 or not re.fullmatch(r"[0-9a-f]{64}", item["sha256"])):
             raise ValueError("工具項目的類型、網址或雜湊不對")
     kinds = [item["kind"] for item in tools]
-    if any(kinds.count(kind) > 1 for kind in RUNTIMES) or ("wheel" in kinds and "python" not in kinds):
-        raise ValueError("tools 的 python、go、node 各最多一個，有 wheel 就要有 python")
+    if len(kinds) - kinds.count("gomod") > TOOL_ITEMS or kinds.count("gomod") > GOMOD_ITEMS:
+        raise ValueError(f"tools 最多 {TOOL_ITEMS} 項加 {GOMOD_ITEMS} 項 gomod")
+    if any(kinds.count(kind) > 1 for kind in RUNTIMES) or ("wheel" in kinds and "python" not in kinds) or ("gomod" in kinds and "go" not in kinds):
+        raise ValueError("tools 的 python、go、node 各最多一個，有 wheel 就要有 python，有 gomod 就要有 go")
+    gomods = [item["url"] for item in tools if item["kind"] == "gomod"]
+    if len(set(gomods)) != len(gomods):
+        raise ValueError("gomod 有重複的網址")
     return tools
 
 
 def _fetch_tool(item: dict, dest: Path, budget: int) -> int:
     url, kind = item["url"], item["kind"]
-    hosts = {"python": PYTHON_REDIRECT_HOSTS, "go": GO_REDIRECT_HOSTS}.get(kind, TOOL_HOSTS[kind])
+    hosts = {"python": PYTHON_REDIRECT_HOSTS, "go": GO_REDIRECT_HOSTS, "gomod": GO_REDIRECT_HOSTS}.get(kind, TOOL_HOSTS[kind])
     downloaded = 0
     for _ in range(6):
         if downloaded >= budget:
@@ -590,6 +601,43 @@ def _unpack_runtime(path: Path, tree: Path, kind: str) -> None:
     stage.rmdir()
 
 
+def _fetch_cached(item: dict, dest: Path, files: Path, budget: int) -> int:
+    """重驗下載快取或重新下載，回傳這一項占用的清單額度。"""
+    cached = files / item["sha256"]
+    if not cached.is_symlink() and cached.is_file():
+        if (size := cached.stat().st_size) > budget:
+            raise OSError("工具已達下載大小上限")
+        shutil.copyfile(cached, dest)
+        try:
+            _verify_tool(dest, item["sha256"])
+            os.utime(cached)
+            return size
+        except OSError:
+            cached.unlink(missing_ok=True)
+    got = _fetch_tool(item, dest, budget)
+    staged = dest.with_suffix(".cache")
+    shutil.copyfile(dest, staged)
+    staged.replace(cached)
+    return got
+
+
+def _prune_files(files: Path) -> None:
+    kept = 0
+    for path in sorted((p for p in files.iterdir() if re.fullmatch("[0-9a-f]{64}", p.name)), key=lambda p: -p.stat().st_mtime):
+        kept += path.stat().st_size
+        if kept > FILES_KEPT:
+            path.unlink(missing_ok=True)
+
+
+def _place_gomod(got: Path, tree: Path, url: str) -> None:
+    target = tree / "gomod" / urlsplit(url).path[1:]  # tool_list 已驗過 GOPROXY 路徑
+    if target.resolve() != target or target.exists():
+        raise OSError("gomod 路徑有連結或重複的檔")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    got.rename(target)
+    target.chmod(0o644)
+
+
 def _install_debs(debs: list[Path]) -> None:
     """deb 裝進系統（沙盒唯讀看得到 /usr）：已是同一版的略過。"""
     want = []
@@ -617,7 +665,7 @@ def prepare_tools(tower_home: Path, tools) -> Path:
         raise OSError("工具目錄不合法")
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     dest = root / hashlib.sha256(json.dumps(items, sort_keys=True).encode()).hexdigest()[:16]
-    ordered = sorted(items, key=lambda i: ("python", "wheel", "go", "node", "deb").index(i["kind"]))
+    ordered = sorted(items, key=lambda i: ORDER.index(i["kind"]))
     debs = [(f"{index}.deb", item["sha256"]) for index, item in enumerate(ordered) if item["kind"] == "deb"]
     with (root / ".lock").open("a") as lock:
         import fcntl
@@ -631,13 +679,18 @@ def prepare_tools(tower_home: Path, tools) -> Path:
                 _install_debs([dest / name for name, _ in debs])
                 os.utime(dest)
                 return dest
-            with tempfile.TemporaryDirectory(prefix=".new-", dir=root) as temporary:
+            files = root / "files"
+            if files.is_symlink():
+                raise OSError("工具目錄不合法")
+            files.mkdir(mode=0o700, exist_ok=True)
+            with ExitStack() as stack, tempfile.TemporaryDirectory(prefix=".new-", dir=root) as temporary:
+                stack.callback(_prune_files, files)
                 work = Path(temporary).resolve()
                 tree, budget = work / "tree", TOOL_BYTES
                 tree.mkdir()
                 for index, item in enumerate(ordered):
                     got = work / f"{index}.{item['kind']}"
-                    budget -= _fetch_tool(item, got, budget)
+                    budget -= _fetch_cached(item, got, files, budget)
                     if item["kind"] == "python":
                         with tarfile.open(got) as tar:
                             tar.extractall(tree, filter="data")
@@ -650,6 +703,8 @@ def prepare_tools(tower_home: Path, tools) -> Path:
                         _unpack_go(got, tree)
                     elif item["kind"] in RUNTIMES:
                         _unpack_runtime(got, tree, item["kind"])
+                    elif item["kind"] == "gomod":
+                        _place_gomod(got, tree, item["url"])
                     else:
                         got.rename(tree / got.name)
                 _install_debs([tree / name for name, _ in debs])

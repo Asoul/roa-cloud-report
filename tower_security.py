@@ -68,11 +68,11 @@ class ArtifactLimit(Exception):
     """建置產物超過封存預算。"""
 
 
-def artifact_names(repo_dir: Path, patterns: list, max_files: int) -> list[Path]:
+def artifact_names(repo_dir: Path, patterns: list, max_files: int, *, suffix: str = "") -> list[Path]:
     names = set()
     for pattern in filter(safe_glob, patterns):
         for path in repo_dir.glob(pattern):
-            if not path.is_symlink() and path.is_file():
+            if path.name.lower().endswith(suffix) and not path.is_symlink() and path.is_file():
                 names.add(path.relative_to(repo_dir))
                 if len(names) > max_files:
                     raise ArtifactLimit("建置產物檔案數超過上限")
@@ -80,8 +80,11 @@ def artifact_names(repo_dir: Path, patterns: list, max_files: int) -> list[Path]
 
 
 def pack_artifacts(repo_dir: Path, patterns: list, log_tail: bytes, max_files: int, max_content: int, max_payload: int) -> tuple[bytes, dict]:
-    """build 的產物（照 glob，只收 repo 裡的一般檔案）和 log 打成 tar.gz；header 列每個產物的路徑、大小、SHA-256。"""
-    names = artifact_names(repo_dir, patterns, max_files)
+    return pack_named_artifacts(repo_dir, artifact_names(repo_dir, patterns, max_files), log_tail, max_content, max_payload)
+
+
+def pack_named_artifacts(repo_dir: Path, names: list[Path], log_tail: bytes, max_content: int, max_payload: int) -> tuple[bytes, dict]:
+    """把產物和 log 打成 tar.gz，header 列每個產物的路徑、大小、SHA-256。"""
     remaining = max_content - len(log_tail)
     items, out = [], io.BytesIO()
     with tarfile.open(fileobj=out, mode="w:gz") as tar:

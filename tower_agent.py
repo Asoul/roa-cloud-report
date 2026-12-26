@@ -269,12 +269,12 @@ def agent_done(argv: list[str]) -> int:
             repo_dir = Path(cur["repo"])
             T.git(repo_dir, "add", "-A")
             try:
-                shots = T.security.artifact_names(repo_dir, cur.get("artifacts") or [], ARTIFACT_FILES)
+                shots = T.security.artifact_names(repo_dir, cur.get("artifacts") or [], ARTIFACT_FILES, suffix=".png")
                 if shots:  # 截圖另外交，不進改動包
                     T.git(repo_dir, "reset", "-q", "tower-head", "--", *(f":(literal){path.as_posix()}" for path in shots))
                 payload = T.git(repo_dir, "diff", "--cached", "--binary", "tower-head").stdout
                 if shots:
-                    payload, extra = T.pack_artifacts(repo_dir, cur["artifacts"], payload)
+                    payload, extra = T.security.pack_named_artifacts(repo_dir, shots, payload, T.MAX_BUILD_CONTENT, T.MAX_PAYLOAD)
                     header.update(extra)
             except T.security.ArtifactLimit as e:
                 print(f"tower: 截圖太多或太大（{e}），最多 {ARTIFACT_FILES} 張；刪掉一些再跑 done")

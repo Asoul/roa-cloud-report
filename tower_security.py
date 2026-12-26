@@ -16,6 +16,7 @@ from contextlib import ExitStack, contextmanager, suppress
 import shutil
 import tarfile
 import tempfile
+import threading
 import sys
 import zipfile
 from urllib.parse import urlsplit
@@ -276,8 +277,8 @@ def job_user() -> int:
     return 0
 
 
-def _root(*argv: str) -> None:
-    subprocess.run(["/usr/bin/sudo", "-n", *argv], check=True, capture_output=True, timeout=120)
+def _root(*argv: str, stdin: str = "", timeout: int = 120) -> str:
+    return subprocess.run(["/usr/bin/sudo", "-n", *argv], check=True, capture_output=True, text=True, timeout=timeout, input=stdin).stdout
 
 
 def _create_job_user(log):
@@ -333,6 +334,101 @@ def _verify_job_user(user) -> None:
     git = ["/usr/bin/git", "config", "--global", "--replace-all", "safe.directory", f"{JOB_WORK_ROOT}/*"]
     if run([*git, rf"^(/private/tmp|{JOB_WORK_ROOT})/\*$"], timeout=60).returncode:
         raise OSError("任務帳號的 git safe.directory 設不起來")
+
+
+PF_ANCHOR = "com.apple/roa-tower-job"  # /etc/pf.conf 本來就有 anchor "com.apple/*"：掛在底下就會套用，不用動主規則
+SHIELD_SECONDS = 5
+
+
+def _guarded_ports(user) -> set[int]:
+    """任務帳號以外（runner、root…）的程序正在聽的 TCP port。用 root 列：runner 自己看不到別人的。"""
+    rows = _root("/usr/sbin/lsof", "-w", "-nP", "-iTCP", "-sTCP:LISTEN", f"-u^{user.pw_uid}", "-Fn", timeout=SHIELD_SECONDS)
+    return {int(p) for p in re.findall(r"^n.*:(\d+)$", rows, re.M)} - {53}  # 保留本機 DNS
+
+
+def _load_shield(user, ports: set[int]) -> None:
+    # 沒寫 inet／inet6：IPv4、IPv6 都擋。連本機自己的位址（含對外網卡的）都走 lo0。
+    rule = f"block return out quick on lo0 proto tcp from any to any port {{ {' '.join(map(str, sorted(ports)))} }} user = {user.pw_uid}\n"
+    _root("/sbin/pfctl", "-a", PF_ANCHOR, "-f", "-", stdin=rule if ports else "", timeout=SHIELD_SECONDS)
+
+
+def _pf_enabled() -> bool:
+    return "Status: Enabled" in _root("/sbin/pfctl", "-s", "info", timeout=SHIELD_SECONDS)
+
+
+def shield_runner_ports(user) -> bool:
+    """native_user 已判定自建帳號只在一次性 Mac 使用。手動指定的帳號不動 pf。"""
+    if os.environ.get("TOWER_JOB_USER"):
+        return False
+    if not disposable_mac():
+        raise OSError("無法確認自建帳號仍在一次性 Mac 上")
+
+    def reaches(address: tuple) -> bool:
+        cmd, env = native_command(user, ["/usr/bin/nc", "-z", "-G", "3", address[0], str(address[1])], {}, cwd=user.pw_dir)
+        return subprocess.run(cmd, env=env, capture_output=True, timeout=30).returncode == 0
+    with ExitStack() as stack:
+        def listen(host: str, family) -> tuple:
+            return stack.enter_context(socket.create_server((host, 0), family=family)).getsockname()
+        loopback = (("127.0.0.1", socket.AF_INET), ("::1", socket.AF_INET6))
+        guarded = [listen(*at) for at in loopback]
+        ports = _guarded_ports(user)
+        if not {a[1] for a in guarded} <= ports:
+            raise OSError("列不出本機在聽的 port")
+        _load_shield(user, ports)
+        if not _pf_enabled():
+            _root("/sbin/pfctl", "-E")
+        if not all(reaches(listen(*at)) for at in loopback):  # 載入後才開對照，不從規則挖掉另一個位址也可能用的 port
+            raise OSError("任務帳號連不到對照用的 port")
+        if any(map(reaches, guarded)):
+            raise OSError("pf 沒擋住任務帳號連 runner 的 port")
+    return True
+
+
+def keep_shield(user, beat) -> None:
+    loaded: set[int] | None = None
+    while not beat.done.is_set():
+        try:
+            ports = _guarded_ports(user)
+            if not _pf_enabled():
+                raise OSError("pf 已停用")
+            if ports != loaded:
+                _load_shield(user, ports)
+                loaded = ports
+        except (OSError, subprocess.SubprocessError, UnicodeError):
+            beat.lost = beat.lost or "runner_exposed"  # 當租約沒了處理：不交成果，逾時後重派
+            beat.on_lost()
+            return
+        beat.done.wait(SHIELD_SECONDS)
+
+
+def stop_job_group(user, pgid: int) -> None:
+    # runner 無權直接送 SIGKILL 給另一個 UID，sudo 也不能轉送 SIGKILL。只停這張任務新建程序群組裡的任務帳號程序。
+    args = ["/usr/bin/pkill", "-KILL", "-g", str(pgid), "-u", str(user.pw_uid), ".*"]
+    cmd, env = native_command(user, args, {}, cwd=user.pw_dir)
+    with suppress(OSError, subprocess.SubprocessError):
+        subprocess.run(cmd, env=env, capture_output=True, timeout=SHIELD_SECONDS)
+
+
+@contextmanager
+def ci_workspace(user, work: Path, beat, refused: type[Exception]):
+    """從下載快照到讀完結果都要更新 pf。等最後一次更新結束，呼叫端才能判斷可否交件。"""
+    try:
+        shielded = user and shield_runner_ports(user)
+    except (OSError, subprocess.SubprocessError, UnicodeError) as e:
+        raise refused(f"無法確認任務帳號的本機連線隔離：{e}"[:300]) from e
+    if user:
+        work = native_workspace(user)
+    else:
+        shutil.rmtree(work, ignore_errors=True)
+        work.mkdir(parents=True)
+    with ExitStack() as stack:
+        stack.callback(shutil.rmtree, work, ignore_errors=True)
+        if shielded:
+            watcher = threading.Thread(target=keep_shield, args=(user, beat), daemon=True)
+            watcher.start()
+            stack.callback(watcher.join)
+        stack.callback(beat.done.set)
+        yield work
 
 
 def native_command(user, argv: list[str], extra: dict, *, cwd: str | None = None) -> tuple[list[str], dict]:

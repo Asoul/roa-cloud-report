@@ -320,7 +320,7 @@ class Beat(threading.Thread):
             self.stop = self.stop or bool(reply.get("stop"))
 
 
-def fetch_tree(task_id: str, lease: str, body: dict, work: Path) -> Path:
+def fetch_tree(task_id: str, lease: str, body: dict, work: Path, check_lease=None) -> Path:
     """下載這張任務的快照解到 work/src/<repo>，回傳 repo 目錄；body 有 git 就做成只有這一版的 git repo。"""
     files = body.get("files")
     if not isinstance(files, list) or not files or not isinstance(body.get("repo"), str) or not NAME.match(body["repo"].lower()):
@@ -346,6 +346,8 @@ def fetch_tree(task_id: str, lease: str, body: dict, work: Path) -> Path:
         safe_extract(archive, (repo_dir / where).resolve() if where != "." else repo_dir)
         archive.unlink()
     repo_dir.mkdir(parents=True, exist_ok=True)
+    if check_lease:
+        check_lease()  # 下載期間若已失去隔離，不能授權任務帳號或執行快照的 Git 指令
     if security.is_native_workspace(work) and (user := security.native_user()) is not None:
         # Grant search only after all broker-side archive writes and extraction have finished.
         subprocess.run(["/bin/chmod", "+a", f"user:{user.pw_name} allow search", str(work)], check=True)
@@ -385,33 +387,37 @@ def run_ci_test(task_id: str, lease: str, body: dict, attempt: int, lease_second
     job_user = security.native_user()
     if body.get("sim") and not job_user:  # 拒收後 sim-run 讓任務回原位排隊，免等租約逾時
         raise Rejected("這台沒有任務帳號（TOWER_JOB_USER），不做模擬器任務")
-    if job_user:
-        work = security.native_workspace(job_user)
-    else:
-        work = HOME / "work" / task_id
-        shutil.rmtree(work, ignore_errors=True)
-        work.mkdir(parents=True)
-    try:
-        repo_dir = fetch_tree(task_id, lease, body, work)
+    procs: list = []
+
+    def kill() -> None:
+        for proc in procs:
+            if job_user and beat.lost == "runner_exposed":
+                security.stop_job_group(job_user, proc.pid)
+            if job_user and proc.poll() is None:
+                # sudo relays TERM to its command running under the separate UID.
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                    continue
+                except subprocess.TimeoutExpired:
+                    pass
+            with_suppress(lambda: os.killpg(proc.pid, signal.SIGKILL))
+
+    beat = Beat(task_id, lease, kill, min(HEARTBEAT_SECONDS, lease_seconds / 3))
+
+    def check_lease() -> None:
+        if beat.lost == "unauthorized":
+            raise Unauthorized("key 被撤或過期")
+        if beat.lost:
+            raise LeaseLost(f"租約沒了（{beat.lost}）")
+
+    with security.ci_workspace(job_user, HOME / "work" / task_id, beat, Rejected) as work:
+        repo_dir = fetch_tree(task_id, lease, body, work, check_lease)
+        check_lease()
         env = {str(k): str(v) for k, v in env_extra.items() if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(k))
                and not SECRET_NAME.search(str(k))}
         out_log = work / "test.log"
         began = time.monotonic()
-        procs: list = []
-
-        def kill() -> None:
-            for proc in procs:
-                if job_user and proc.poll() is None:
-                    # sudo relays TERM to its command running under the separate UID.
-                    proc.terminate()
-                    try:
-                        proc.wait(timeout=5)
-                        continue
-                    except subprocess.TimeoutExpired:
-                        pass
-                with_suppress(lambda: os.killpg(proc.pid, signal.SIGKILL))
-
-        beat = Beat(task_id, lease, kill, min(HEARTBEAT_SECONDS, lease_seconds / 3))
         beat.start()  # 開模擬器可能要幾分鐘，先開始續租
         xenv = xcode_env(body.get("xcode")) if PLATFORM == "macos" else {}
         env.update(xenv)
@@ -428,14 +434,14 @@ def run_ci_test(task_id: str, lease: str, body: dict, attempt: int, lease_second
                 tools, code, status = None, 70, "failed"
                 out_log.write_text(f"[tower] 工具沒裝好：{e}"[:400] + "\n", encoding="utf-8")
             else:
-                if beat.lost == "unauthorized":
-                    raise Unauthorized("準備時 key 被撤或過期")
-                if beat.lost:
-                    raise LeaseLost(f"準備時租約沒了（{beat.lost}）")
+                check_lease()
                 cmd, outer_env = security.job_command(HOME, repo_dir, ["/bin/bash", "-c", command], env, tools)
                 with out_log.open("wb") as fh:
+                    check_lease()
                     procs.append(subprocess.Popen(cmd, cwd=repo_dir, env=outer_env, stdin=subprocess.DEVNULL, stdout=fh,
                                                   stderr=subprocess.STDOUT, start_new_session=True))
+                    if beat.lost:  # 建立程序時失去保護，on_lost 當時還看不到它
+                        kill()
                     try:
                         code = procs[0].wait(timeout=timeout)
                         status = "passed" if code == 0 else "failed"
@@ -443,13 +449,10 @@ def run_ci_test(task_id: str, lease: str, body: dict, attempt: int, lease_second
                         kill()
                         code, status = procs[0].wait(), "timeout"
         finally:
-            beat.done.set()
+            procs.clear()
             if sim:
                 sim.delete()
-        if beat.lost == "unauthorized":
-            raise Unauthorized("跑的時候 key 被撤或過期")
-        if beat.lost:
-            raise LeaseLost(f"跑的時候租約沒了（{beat.lost}）")
+        check_lease()
         with out_log.open("rb") as stream:
             log_bytes = stream.seek(0, os.SEEK_END)
             stream.seek(max(0, log_bytes - LOG_CAP))
@@ -466,9 +469,8 @@ def run_ci_test(task_id: str, lease: str, body: dict, attempt: int, lease_second
                   "truncated": log_bytes > LOG_CAP, "finished_at": now().isoformat(timespec="seconds"), "platform": PLATFORM, **extra}
         if PLATFORM == "macos":
             header["xcresult"] = xcresults(repo_dir, began, **({"extra_env": xenv} if xenv else {}))
-        return {"header": header, "log": tail, "stop": beat.stop}
-    finally:
-        shutil.rmtree(work, ignore_errors=True)
+    check_lease()
+    return {"header": header, "log": tail, "stop": beat.stop}
 
 
 def xcodebuild_command(spec) -> str | None:

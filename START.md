@@ -59,7 +59,7 @@ python3 ~/.roa-tower/tower.py enroll - --url {{TOWER_URL}}
 
 這台在做的網頁遊戲或網站要上線時，不用 GitHub、Cloudflare 的帳號或 key：送給 Mini，Mini 審過替你存 GitHub、部署 Cloudflare Pages。
 
-> 發版和送影片都使用 Mini 給的 `<專案>` 名稱（例如打擊抽菸大壞蛋是 `city-tps`）和綁給該專案的 key。送影片還需要 Mini 開啟該專案的影片收件。`publish` 或 `send-media` 回 HTTP 403 時，`release_key_not_bound` 表示 key 未綁定專案，`type_not_allowed` 表示 key 的政策不准送這類檔案。回報錯誤及 `~/.roa-tower/enroll.json` 的 `key_id`，讓 Mini 核對權限與綁定（`mini/publish.py bind-key`）。不要改用別的方法把檔案傳出去。
+> 發版和送影片都使用 Mini 給的 `<專案>` 名稱（例如打擊抽菸大壞蛋是 `city-tps`）和 Mini 綁給該專案的報到 key，名稱不符會退回。送影片還需要 Mini 開啟該專案的影片收件。`publish` 或 `send-media` 回 HTTP 403 時，`release_key_not_bound` 表示 key 未綁定專案，`type_not_allowed` 表示 key 的政策不准送這類檔案。回報錯誤，若使用報到 key 則一併附上 `~/.roa-tower/enroll.json` 的 `key_id`，讓 Mini 核對權限與綁定（`mini/publish.py bind-key`）。不要改用別的方法把檔案傳出去。
 
 1. 先建置好（例如 `npm run build`，產生 `dist/`），commit 或存好原始碼。
 2. 送出：

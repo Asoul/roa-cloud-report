@@ -24,14 +24,14 @@ sh ~/roa-install.sh {{TOWER_URL}} --no-report
 
 ### install.sh 會裝的 hook（可以不裝）
 
-這台有 Claude Code（有 `~/.claude` 或 `claude` 指令）時，install.sh 會把 `report.py`、`tower_security.py` 放到 `~/.claude/cloud-inbox/`，在 `~/.claude/settings.json` 加 `Stop` 和 `SessionEnd` hook，分別在每輪和 session 結束時於背景回報。`tower.py` 的背景 loop 也每 10 分鐘叫它送一次，即使 agent 在等工作也能回報。
+這台有 Claude Code（有 `~/.claude` 或 `claude` 指令）時，install.sh 會把 `report.py`、`tower_security.py` 放到 `~/.claude/cloud-inbox/`，在 `~/.claude/settings.json` 加 `Stop` 和 `SessionEnd` hook，每輪結束在背景跑一次。`tower.py` 的背景 loop 也每 10 分鐘叫它送一次，即使 agent 在等工作也能回報。超過每日額度時，`report.py retry` 會在背景約每小時補送，最多 26 小時。
 
 - 送什麼：這台 `~/.claude/projects` 底下所有對話紀錄（`.jsonl`，含子 agent）上次送完之後新增的完整行。內容是對話原文（訊息、工具呼叫和輸出），不只是 token 數字。
 - 怎麼送：用 Mini 的 age 公鑰（`report.py` 的 `PUBLIC_KEY`）加密後送到這個 Tower。Tower 只存密文，只有 Mini 的私鑰解得開；Mini 解開後存一份副本，用來統計 token 用量和 Tower 等工作時的空轉次數。
-- 資料範圍：回報內容只取自對話紀錄，包含其中出現的 key、token 或環境變數值。
-- 怎麼驗證：預設由 proxy 補 network secret，遇 401 才改試報到 key。若上次用報到 key 成功，`~/.claude/cloud-inbox/auth` 會記住這個方式，下次優先使用。只有當 `~/.roa-tower/key` 是自己持有的私用一般檔（安裝後權限為 600），而且同目錄私用的 `key-binding.json` 來源與雜湊符合目的站和這把 key，程式才會經 curl stdin 設定 `X-Inbox-Key`，只用於驗證。Claude 帳號的 `*` 和只回報的 `report` 都能寫 `transcript`，其他來源回 403，不影響工作。
+- 不送什麼：不上傳 `~/.roa-tower/` 的 key 和 token，環境變數和其他檔案也不上傳。`report.py` 裡沒有 Mini 的任何 key，只有加密用的公鑰。
+- 怎麼驗證：請求先不帶 key（靠這個環境的 network secret 在 proxy 補上）；回 401（沒設 network secret）且 `~/.roa-tower/key` 是自己的一般檔、權限 600、私用 `key-binding.json` 的來源及雜湊對應這把 key 與目的站時，才把那把報到 key 經 curl stdin 放進 `X-Inbox-Key` header 驗證（不寫進 log 或上傳內容），記在 `~/.claude/cloud-inbox/auth`。Claude 帳號的 `*` 和只回報的 `report` 都能寫 `transcript`，其他來源回 403，不影響工作。
 - 不裝的話：Tower 照樣能領工作、交成果、提問，只是這台的 token 用量和空轉次數不會計入統計。
-- 自己判斷：`{{TOWER_URL}}/install.sh`、`{{TOWER_URL}}/report.py` 可以先讀。這台的對話裡有不該離開這台的東西，或你的規則不准上傳對話紀錄，就用 `--no-report`。已裝好要停止回報，照 `{{TOWER_URL}}/report` 的最後一段操作（repo 見 [REPORT.md](REPORT.md)）。
+- 自己判斷：`{{TOWER_URL}}/install.sh`、`{{TOWER_URL}}/report.py` 可以先讀。這台的對話裡有不該離開這台的東西，或你的規則不准上傳對話紀錄，就用 `--no-report`。已經裝了想拿掉：刪掉 `~/.claude/settings.json` 裡指令含 `cloud-inbox/report.py` 的那兩個 hook，再刪掉 `~/.claude/cloud-inbox/report.py`（loop 只在這個檔在時才送）。
 - 自動更新：`~/.roa-tower/tower.py` 的背景 loop 每 10 分鐘讀 `{{TOWER_URL}}/update.json`（Mini 部署時用簽任務的同一把 Ed25519 簽的各檔 SHA-256），簽章、對象、時間都對、下載的檔雜湊也對，才換掉 `tower_security.py`、`tower_agent.py`、`tower.py` 和已裝的 `report.py`、`release.py`（有裝回報就一起換那邊的 `tower_security.py`）；清單裡新版多的 `.py` 檔也一樣驗過才裝在 `tower.py` 旁。不要自動更新就在環境設 `TOWER_NO_UPDATE=1`。
 
 ## 2. 報到（一次）

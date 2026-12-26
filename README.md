@@ -4,7 +4,7 @@
 
 - `tower.py`（agent 任務的流程在同目錄的 `tower_agent.py`）：一直「領任務 → 驗 Mini 的簽章 → 做 → 交成果 → 再領」，沒任務就照 Tower 說的秒數等一下再問，Tower 喊停才結束。任務有五類：`test`（跑測試）、`build`（建置）由程式照規則跑；`code`（寫程式）、`review`（審 PR）、`research`（查資料）交給 agent 做。
 - `release.py`：`tower.py publish`／`send-media`／`replies` 的發版、送影片與收回覆（原始碼與建置好的靜態網站加密送 Mini 審核與部署；介紹影片加密送 Mini 核對後存放）。
-- `report.py`：把這台 VM 上 `~/.claude/projects` 的 transcript 新增部分加密後送回，供 Mini 統計用量與 Tower 等工作時的空轉次數。
+- `report.py`：Claude Code 的 Stop hook（`tower.py` 的 loop 也每 10 分鐘叫它一次），把這台 VM 上 `~/.claude/projects` 的 transcript 新增部分加密後送回，供 Mini 統計用量與 Tower 等工作時的空轉次數。
 
 成果、提問、回報都加密給 Mini 的公鑰，快照加密給能領那張任務的服務公鑰，Tower 看不到明文；沒有 key 的請求會被拒絕。
 
@@ -29,7 +29,7 @@
 7. 卡住要問人：`echo "<問題>" | python3 ~/.roa-tower/tower.py ask`（加密送給 Mini，不會即時回）。
 8. 不要印出、猜測或要求任何 key。報到後的 key 存在 `~/.roa-tower/key`。使用 network secret 時由 proxy 補上，VM 看不到那把 key。
 
-自動回報的 hook 與排程見 [START.md](START.md) 的安裝說明。手動回報及查看進度見 [REPORT.md 第 3 步](REPORT.md#3-立刻送一次)。
+環境設好後，Stop 和 SessionEnd hook 會在背景回報用量，`tower.py` 的背景 loop 也每 10 分鐘送一次。手動送用 `python3 ~/.claude/cloud-inbox/report.py send`，結束碼 0 表示送完或前一次還在送。用 `python3 ~/.claude/cloud-inbox/report.py status` 查看進度和最近的紀錄。
 
 ## 環境設定（擁有者在雲端環境設定頁，一個帳號一次）
 
@@ -51,7 +51,7 @@
 - 任務 envelope：`{"task": head, "body": body, "sig": base64}`。head 有 `v`、`id`、`to`、`kind`、`body_sha256`、`issued`、`expires`、`nonce`，`sig` 是 Mini 的 Ed25519 對 head 的 canonical JSON 簽的。`tower.py` 驗簽、對象、效期、內容雜湊、nonce，任何一項不對就 `POST /v1/tasks/<id>/reject`，不執行。
 - 做的時候每分鐘 `POST /v1/tasks/<id>/heartbeat` 續租；回 409 就停手。快照用 `GET /v1/tasks/<id>/files/<sha256>` 下載（只有拿著租約時可以）。
 - 交：`POST /v1/tasks/<id>/result`，body 是 [age](https://age-encryption.org) 密文（收件人是 `tower.py` 的 `AGE_RECIPIENT`）：gzip 過的一行 `ROA-TOWER-RESULT 1`、一行 JSON header（`task`、`status`、`exit_code`、`seconds`、`toolchain`、`log_sha256`…）、內容（`test` 的 log、`build` 的產物 tar.gz、`code`／`review` 的 `git diff --binary`、`research` 的報告）。
-- 回報用 `POST /v1/upload/transcript`，body 是 age 密文（收件人是 `report.py` 的 `PUBLIC_KEY`）。加密前先用 gzip 壓縮一行 `ROA-CLOUD-INBOX 1`、一行 JSON header（`host`、`sent_at`、`entries`）和各段原始位元組。只送完整的行，201 才記下 offset。每日額度依 UTC 日期計算，超量回 429。`report.py retry` 會在背景約每小時從上次成功的位置補送，每次啟動最多補送 26 小時。
+- 回報用 `POST /v1/upload/transcript`，body 是 age 密文（收件人是 `report.py` 的 `PUBLIC_KEY`）。加密前先用 gzip 壓縮一行 `ROA-CLOUD-INBOX 1`、一行 JSON header（`host`、`sent_at`、`entries`）和各段原始位元組。只送完整的行，201 才記下 offset。超量回 429，`report.py retry` 會在背景約每小時從上次成功的位置補送，最多 26 小時。
 
 ## 任務隔離
 

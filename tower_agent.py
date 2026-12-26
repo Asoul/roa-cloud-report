@@ -465,20 +465,24 @@ def install_pin() -> str:
     return pin
 
 
-def child_token(args: list[str]) -> int:
-    """替自己開的子 session 申請一張報到 token（帳號同自己、權限不超過自己）；印在最後一行，寫進子 session 的第一句話。"""
+def child_token(args: list[str], report: bool = False) -> int:
+    """替子 session 申請一次性 token，最後一行給它當第一句話。report=True 只給回報用量的權限。"""
     ttl = int(args[args.index("--ttl") + 1]) if "--ttl" in args else 600
     try:  # 和 Mini 的 enroll-token 同一套（mini/enroll.py start_sentence）：install.sh 的雜湊寫進那句話，子 session 先核對再執行
         pin = install_pin()
     except OSError as e:
         print(f"tower: 拿不到驗過的 install.sh 雜湊，不發 token：{e}", file=sys.stderr)
         return 1
-    code, reply = T.call_json("POST", "/v1/enroll-tokens", {"ttl_seconds": ttl, "note": f"子 session（{T.host_id()[:8]} 申請）"})
-    if code != 201:
-        print(f"tower: 申請不到 HTTP {code} {reply}", file=sys.stderr)
+    if report:  # 小弟的 key 不能超過發出時的母 key 效期，沒跑 loop 的主串也在這裡嘗試續期
+        T.renew_if_due(6 * 86400)
+    who = f"{'小弟回報' if report else '子 session'}（{T.host_id()[:8]} 申請）"
+    code, reply = T.call_json("POST", "/v1/enroll-tokens", {"ttl_seconds": ttl, "note": who, **({"report": True} if report else {})})
+    if code != 201 or (report and reply.get("policy") != "report"):  # 舊 Worker 不認得 report，會發能領任務的那種：不印出來
+        print(f"tower: 申請不到 HTTP {code} { {k: v for k, v in reply.items() if k != 'token'} }", file=sys.stderr)
         return 1
-    print(f"tower: 子 session 用的報到 token（{reply['id']}，{ttl // 60} 分鐘內、只能用一次，帳號 {reply['account']}）：")
-    print(f"讀 {T.URL}/start 照做；install.sh 的 SHA-256 必須是 {pin}，不合就停下回報、不要執行，報到 token 是 {reply['token']}")
+    page, word = ("report", "回報") if report else ("start", "報到")
+    print(f"tower: {'一個小弟' if report else '子 session '}用的{word} token（{reply['id']}，{ttl // 60} 分鐘內、只能用一次，帳號 {reply['account']}）：")
+    print(T.security.start_sentence(T.URL, pin, reply["token"], page))
     return 0
 
 

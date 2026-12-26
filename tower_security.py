@@ -147,6 +147,12 @@ def https_origin(url: str) -> str:
     return "https://" + host + (f":{port}" if port not in (None, 443) else "")
 
 
+def start_sentence(url: str, pin: str, token: str, page: str = "start", action: str = "照做") -> str:
+    """Mini 與雲端主串共用的報到指令，附上 Mini 確認的安裝檔雜湊。"""
+    word = "回報" if page == "report" else "報到"
+    return f"讀 {url}/{page} {action}；install.sh 的 SHA-256 必須是 {pin}，不合就停下回報、不要執行，{word} token 是 {token}"
+
+
 def private_text(path: Path) -> str:
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "r", encoding="utf-8") as fh:

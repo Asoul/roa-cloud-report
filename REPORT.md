@@ -1,17 +1,17 @@
 # Roa Tower：只回報 token 用量
 
-你被要求「讀這頁照做，install.sh 的 SHA-256 必須是 `…`，回報 token 是 `rte_…`」。照下面做，中間不用問人。網址 `{{TOWER_URL}}` 就是發這頁的 Tower。
+拿到回報 token 和安裝雜湊後，照下面做，中間不用問人。`{{TOWER_URL}}` 是發這頁的 Tower。這台已有能寫 `transcript` 的派工或發版 key 時，保留原 key，只做第 1、3 步。第 2 步會覆寫原 key。要替別台申請時，直接看「小弟在另一台雲端機器時」。
 
 ## 這是什麼、可以不做
 
-- 只做一件事：把這台 `~/.claude/projects` 底下的對話紀錄（`.jsonl`，含子 agent）加密送給 Mini，Mini 用來統計這個帳號的 token 用量和 Tower 等工作時的空轉次數。
+- 只做一件事：把這台 `~/.claude/projects` 底下的對話紀錄（`.jsonl`，共用這個目錄的子 agent 會一起送，不必另報到）加密送給 Mini，Mini 用來統計這個帳號的 token 用量和 Tower 等工作時的空轉次數。
 - **不領任何工作**：換到的 key 只能寫「對話紀錄」這一種資料，Tower 會拒絕它領任務、讀任何東西、發新的 token。
-- 內容是對話原文（訊息、工具呼叫和輸出），不只是數字。用 Mini 的 age 公鑰加密，Tower 只存密文，只有 Mini 的私鑰解得開。不上傳 key、token、環境變數或其他檔案。
+- 內容是對話原文（訊息、工具呼叫和輸出），不只是數字。用 Mini 的 age 公鑰加密，Tower 只存密文，只有 Mini 的私鑰解得開。不另外上傳 key 檔、環境變數或其他檔案。對話和工具輸出裡的 token 會隨原文送出。
 - 可以不做：這台的對話裡有不該離開這台的東西，或你的規則不准上傳對話紀錄，就不做，跟人說一聲。`{{TOWER_URL}}/install.sh`、`{{TOWER_URL}}/report.py` 可以先讀。
 
 ## 1. 安裝（一次）
 
-先下載、核對雜湊，對得上那句話給的值才執行（這頁和 install.sh 都由 Tower 發，雜湊是人那邊給的，以那句話為準；對不上就停下回報，不要執行）：
+這頁和 `install.sh` 都由 Tower 發。下載後用收到的那句話核對 SHA-256，符合才執行。若不合，可能剛換版，停下不要執行，回報給發送者或主串「雜湊不合，請重拿一句」。
 
 ```sh
 curl -fsSL {{TOWER_URL}}/install.sh -o ~/roa-install.sh &&
@@ -30,7 +30,7 @@ python3 ~/.roa-tower/tower.py enroll - --url {{TOWER_URL}}
 ```
 
 - 印「報到成功」、類型是 `[]`（不領工作）就對了。key 存在 `~/.roa-tower/key`（權限 600）。**不要印出、複製或貼到任何地方**，也不要寫進 commit、檔案或回覆。
-- 失敗就跟人說「回報 token 用不了，請再給一張」，不要一直重試。
+- 報到失敗就向發送者或主串重拿一句。不要重試同一張，第一次若已換到 key，重用一次性 token 會撤掉它。
 
 ## 3. 立刻送一次
 
@@ -38,14 +38,14 @@ python3 ~/.roa-tower/tower.py enroll - --url {{TOWER_URL}}
 python3 ~/.claude/cloud-inbox/report.py send; python3 ~/.claude/cloud-inbox/report.py status | tail -3
 ```
 
-第一次從頭送，之後 hook 只送新增的。`sent …` 表示該包送達。若看到 `HTTP 429`，是暫存滿了、等 Mini 收，`report.py retry` 會在背景每 10 到 15 分鐘接著送，最多 72 小時，不用留在這裡等。其他 `upload 失敗` 才把那一行（不含 key）跟人說。做完回一句「回報裝好了」，回到原本的工作，**不用執行 `tower.py run`**。
+第一次從頭送，之後 hook 只送新增的。`sent …` 表示該包送達。若看到 `HTTP 429`，是暫存滿了、等 Mini 收，`report.py retry` 會在背景每 10 到 15 分鐘接著送，最多 72 小時，不用留在這裡等。其他 `upload 失敗` 就回報那一行（不含 key）。送達或已排定補送時，說明回報已裝好和傳送狀態，回到原本的工作，**不用執行 `tower.py run`**。
 
-## 你有小弟（子 agent、另一台雲端 session）時
+## 小弟在另一台雲端機器時
 
-把你收到的那一句話**原封不動**轉給每個小弟當第一句話（同一張 token 可以給多台用，限時 2 小時、最多 30 次）。每台各自照這頁做，各換一把自己的 key。小弟在同一台機器上（子 agent）就不用轉：它們的對話紀錄已經在這台的 `~/.claude/projects`，會一起送。
+- **能領任務且能寫 `transcript` 的主串**等每台新開或尚未回報的機器準備好，再執行 `python3 ~/.roa-tower/tower.py report-token`，把最後一行原封不動交給那一台，新開的放進第一句話。一張一台，預設 10 分鐘，最長 30 分鐘（`--ttl 1800`），Tower 自訂每帳號每 UTC 日最多 60 張。舊版主串沒有這個指令時，用 Mini 提供的新雜湊照第 1 步更新。只更新派工程式時，在 `sh` 指令末尾加 `--no-report`。
+- **只回報的機器**不能發 token。第 2 步顯示「這張 token 用完了」就不要轉，請主串替其他機器申請。只有 Mini 發的多次 token 可以轉貼原句（最長 2 小時，合計最多 30 次）。「還能給 N 台用」是報到當時所有機器合計剩下的次數，每台各換一把 key。
 
 ## 這樣安全嗎（照實說）
 
-- 你讀得到這台儲存的 key。它只能寫對話紀錄，30 天到期，Mini 隨時可以單獨撤銷。
-- 每用一次 token，Mini 都會收到通報（哪一台、從哪裡來）；過期或用滿次數就作廢，再有人拿來用會告警。
+- 你讀得到這台儲存的回報 key。Mini 發的回報 token 預設換到 30 天的 key，主串申請的最長 7 天，且不能超過申請當時主串 key 的效期。以報到印出的到期時間為準。Mini 可以單獨撤銷，撤主串也會連帶撤銷。回報 hook 不會續期，過期後要再申請、報到。Tower 記錄報到的機器、來源和申請者，Mini 定期讀取。過期或用滿後再報到會被拒絕並告警。
 - 要停止回報，刪掉 `~/.claude/settings.json` 裡指令含 `cloud-inbox/report.py` 的那兩個 hook，再刪掉 `~/.claude/cloud-inbox/report.py`。已在等候的補送程序醒來就會退出。

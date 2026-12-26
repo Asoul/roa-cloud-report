@@ -14,7 +14,7 @@
 
 ## 只回報用量
 
-別人給你「讀 `<Tower 網址>/report` 照做；install.sh 的 SHA-256 必須是 `…`，回報 token 是 `rte_…`」時，照那一頁做：裝好、`tower.py enroll - --url <Tower 網址>` 從私用 stdin 讀取 token，換到一把只能送對話紀錄的 key（不能領工作、不能讀任何東西），立刻 `report.py send` 送一次，之後由 hook 送新增的部分。可以不做。同一張 token 限時 2 小時、最多 30 台可用，主串可以把同一句轉給它的子 session；每用一次 Mini 都會收到通報。說明頁的正本是這個 repo 的 `REPORT.md`。
+能領任務且能寫 `transcript` 的主串可用 `tower.py report-token` 替另一台機器申請回報用量。收到 `/report` 指令時可自行決定是否回報，保留既有 key、安裝 hook 和轉貼原句的條件見 [REPORT.md](REPORT.md)。
 
 ## 給雲端 session 裡的 agent
 
@@ -43,7 +43,7 @@
 
   installer、`tower.py`、`tower_agent.py`、`tower_security.py`、`release.py`、`report.py` 都由 Tower 發（內容和這裡相同，部署 Tower 時打包進去），不從這個 repo 下載，所以這個 repo 被改也不會影響已設好的環境；這裡只放說明和原始碼。installer 依系統用 apt（Linux 裝 `age`、`openssl`、`bubblewrap`）或 Homebrew（Mac 裝 `age`、`openssl@3`）補裝，下載 `tower.py`、`tower_agent.py`、`tower_security.py`、`release.py` 到 `~/.roa-tower/`（SHA-256 對得上 `PINS` 才裝）；有 Claude Code 的話再把 `report.py`、`tower_security.py` 放到 `~/.claude/cloud-inbox/`、把 Stop／SessionEnd hook 寫進 `~/.claude/settings.json`（把這台的對話紀錄加密送回統計用量；網址後面加 `--no-report` 就不裝，領工作不受影響，細節見 `START.md`「install.sh 會裝的 hook」）。任何一步失敗都只印訊息、照樣結束碼 0，不會讓 session 開不起來。
 
-沒有 network secret 的服務可將 key 放在 `TOWER_KEY`、網址放在 `TOWER_URL`，並將 `TOWER_KEY_ORIGIN` 固定為發 key 的 HTTPS 站。從 Tower 下載同版的 `tower.py` 和 `tower_security.py` 到同一個目錄後，執行 `python3 tower.py loop`。執行 `run`、`done` 還要下載同版的 `tower_agent.py`。執行 `publish`、`send-media`、`replies` 還要下載同版的 `release.py`。用固定 key 的服務要發版或送影片時，先移除環境變數裡的固定 key，改用 [START.md 第 4 節](START.md#4-發版有人說發版時) 說的專案報到 key。
+沒有 network secret 的服務可將 key 放在 `TOWER_KEY`、網址放在 `TOWER_URL`，並將 `TOWER_KEY_ORIGIN` 固定為發 key 的 HTTPS 站。從 Tower 下載同版的 `tower.py` 和 `tower_security.py` 到同一目錄後執行 `python3 tower.py loop`。`run`、`done`、`child-token`、`report-token` 還需要同版 `tower_agent.py`。`publish`、`send-media`、`replies` 還需要同版 `release.py`。要發版或送影片時，先移除環境變數裡的固定 key，改用 [START.md 第 4 節](START.md#4-發版有人說發版時) 的專案報到 key。
 
 ## 協定（摘要）
 

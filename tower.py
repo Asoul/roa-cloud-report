@@ -2,8 +2,9 @@
 """Roa Tower 的服務端程式：一直「領任務 → 驗 Mini 的簽章 → 做 → 交成果 → 再領」，沒任務就照 Tower 說的秒數等一下再問。
 只用 Python 標準庫、curl、openssl（3.x，驗 Ed25519）、age（加密成果）。任何能跑 Python、發 HTTPS 的服務都能用，不綁 Claude。
 
-  tower.py enroll [-] [--url 網址]   用一次性報到 token 換這台自己的 key（存在 ~/.roa-tower/key，0600），之後照常 run
+  tower.py enroll [-] [--url 網址]   用報到 token 換這台自己的 key（存在 ~/.roa-tower/key，0600），只回報用量時不用 run
   tower.py child-token [--ttl 秒]        替自己開的子 session 申請一張報到 token（權限不超過自己），印在最後一行
+  tower.py report-token [--ttl 秒]       替一個小弟申請一張只回報用量的 token（不能領任務、不能再申請），印在最後一行
   tower.py run      給 agent 用：背景沒在跑就把 loop（test、build）開起來；有要 agent 做的任務（code、review、research）
                     就領一張、準備好工作目錄並印出說明後結束，沒有就看進度最多 tower_agent.WATCH_SECONDS 秒；最後一行說下一步
   tower.py run --loop [--minutes 9]  同上，背景 loop 死了就重開，最多等 --minutes 分鐘，只印摘要和下一步
@@ -625,10 +626,10 @@ def submit(task_id: str, lease: str, sealed: bytes) -> None:
 # ---------------------------------------------------------------- 循環
 
 
-def renew_if_due() -> None:
-    """報到的 key 剩不到 RENEW_BEFORE 秒就續；續不了只記 log（到期後 401 再停）。"""
+def renew_if_due(before: float = RENEW_BEFORE) -> None:
+    """報到的 key 剩不到 before 秒就續；續不了只記 log（到期後 401 再停）。"""
     info = read_json(ENROLLED)
-    if (not info or any(os.environ.get(k) for k in KEY_ENV) or float(info.get("expires", 0)) / 1000 - time.time() > RENEW_BEFORE
+    if (not info or any(os.environ.get(k) for k in KEY_ENV) or float(info.get("expires", 0)) / 1000 - time.time() > before
             or time.time() - float(info.get("renewed_at", 0)) < 3600):  # 效期本來就短於兩天的 key 一小時最多續一次
         return
     info["renewed_at"] = time.time()
@@ -887,7 +888,8 @@ def enroll(args: list[str]) -> int:
     if reply.get("kinds") and PLATFORM not in reply.get("platforms", []):  # 沒有 kinds：只回報的 key（/report），不領工作，送用量交給 report.py
         print(f"tower: 注意：這台是 {PLATFORM}，但 key 只准 {reply.get('platforms')}，領不到任務。", file=sys.stderr)
     if not reply.get("kinds"):
-        print(f"這把 key 只回報用量、不領工作，不用執行 run。下一步：`{sys.executable} ~/.claude/cloud-inbox/report.py send`。")
+        spare = f"這張 token 還能給 {reply['uses_left']} 台用。" if reply.get("uses_left") else "這張 token 用完了，不要轉給別人。"
+        print(f"這把 key 只回報用量、不領工作，不用執行 run。{spare}下一步：`{sys.executable} ~/.claude/cloud-inbox/report.py send`。")
     elif (ME.parent / "tower_agent.py").exists():
         print(f"下一步：{agent().again()}。")
     return 0
@@ -903,8 +905,8 @@ def show_status() -> int:
 if __name__ == "__main__":
     if sys.argv[1:2] == ["enroll"]:
         sys.exit(enroll(sys.argv[2:]))
-    if sys.argv[1:2] == ["child-token"]:
-        sys.exit(agent().child_token(sys.argv[2:]))
+    if sys.argv[1:2] in (["child-token"], ["report-token"]):
+        sys.exit(agent().child_token(sys.argv[2:], report=sys.argv[1] == "report-token"))
     if sys.argv[1:3] == ["run", "--loop"]:
         rest = sys.argv[3:]
         if rest[:1] == ["--minutes"] and len(rest) == 2 and re.fullmatch(r"\d+(\.\d+)?", rest[1]) and 0 < float(rest[1]) <= 600:
@@ -915,10 +917,8 @@ if __name__ == "__main__":
         sys.exit(getattr(release, sys.argv[1].replace("-", "_"))(sys.modules[__name__], sys.argv[2:]))
     commands = {"run": agent_run, "loop": loop, "once": lambda: loop(single=True), "status": show_status, "ask": ask,
                 "beat": lambda: agent().agent_beat(), "job-user": lambda: security.job_user()}
-    if sys.argv[1:2] == ["task-exec"]:
-        sys.exit(agent().task_exec(sys.argv[2:]))
-    if len(sys.argv) >= 2 and sys.argv[1] == "done":
-        sys.exit(agent().agent_done(sys.argv[2:]))
+    if sys.argv[1:2] in (["task-exec"], ["done"]):
+        sys.exit((agent().task_exec if sys.argv[1] == "task-exec" else agent().agent_done)(sys.argv[2:]))
     if len(sys.argv) != 2 or sys.argv[1] not in commands:
         sys.exit(__doc__)
     sys.exit(commands[sys.argv[1]]())

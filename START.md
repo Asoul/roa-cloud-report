@@ -105,6 +105,6 @@ python3 ~/.roa-tower/tower.py send-media <專案> <影片檔> [--name <檔名>] 
 
 ## 這樣安全嗎（照實說）
 
-- agent 讀得到報到後存在這台的 key，被誘導時也可能拿去用。每把 key 的權限由來源和報到 token 決定。例如 Grok Mac 預設能領 macOS 的 `test`、`build` 和不限平台的 `code`，能交成果、提問。
+- agent 讀得到報到後存在這台的 key，被誘導時也可能拿去用。每把 key 的權限由來源和報到 token 決定。例如 Grok Mac 預設能領 macOS 的 `test`、`build` 和未帶 `tools` 的 `code`，能交成果、提問。
 - 有人拿用過的 token 再來報到時，Tower 會拒絕、立刻撤掉那張 token 換出的 key，並通報 Mini。這台也得重新報到。
 - 任務都有 Mini 的 Ed25519 簽章，`tower.py` 驗過才跑；快照加密給這台的公鑰（私鑰 `~/.roa-tower/snapshot.key`），成果用 Mini 的公鑰加密，Tower 只看得到密文。

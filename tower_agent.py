@@ -25,6 +25,7 @@ AGENT_MAX_SECONDS = 4 * 3600  # agent 任務最多續租這麼久，session 斷�
 REPORT = Path(os.environ.get("CLOUD_INBOX_HOME") or Path.home() / ".claude/cloud-inbox") / "report.py"  # install.sh 裝的回報程式
 STOP_RUN = "有設 /loop 或排程重跑這個指令的，先取消它，再停下。不要再執行 run，也不用總結。"
 ENDED = f"Tower 喊停了（例如這台已排定關機），這個 session 可以結束。{STOP_RUN}"
+ARTIFACT_FILES = 64  # code 任務一次最多交回幾張截圖
 CHORE_SECONDS = float(os.environ.get("TOWER_CHORE_SECONDS") or 600)  # loop 每隔這麼久送一次對話紀錄、看一次有沒有新版
 FORCE_GAP = float(os.environ.get("TOWER_FORCE_UPDATE_SECONDS") or 300)  # Tower 叫更新時，提早檢查最多這麼久一次
 TASK_RULES = """# Roa Tower 任務 {id}（{kind}，第 {attempt} 次）
@@ -103,6 +104,17 @@ def prepare_agent(task_id: str, lease: str, head: dict, body: dict, attempt: int
     kind, prompt, schema = head["kind"], body.get("prompt"), body.get("schema")
     if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 200_000 or not (schema is None or isinstance(schema, dict)):
         raise T.Rejected(f"{kind} 內容不對")
+    tools, artifacts = body.get("tools"), body.get("artifacts")
+    if artifacts is not None and not (kind == "code" and isinstance(artifacts, list) and 0 < len(artifacts) <= 16
+                                      and all(T.security.safe_glob(p) for p in artifacts)):
+        raise T.Rejected("artifacts 不對")
+    if tools is not None:
+        try:
+            if kind not in ("code", "review"):
+                raise ValueError("只有 code、review 能帶")
+            T.security.tool_list(tools)
+        except ValueError as e:
+            raise T.Rejected(f"tools 不對：{e}") from e
     base = agent_dir() / task_id
     base.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     base.parent.chmod(0o700)
@@ -130,13 +142,23 @@ def prepare_agent(task_id: str, lease: str, head: dict, body: dict, attempt: int
     if schema is not None:
         (base / "schema.json").write_text(json.dumps(schema, ensure_ascii=False, indent=1))
         finish += f"回答照 `{base / 'schema.json'}` 寫進 `{base / 'answer.json'}`；"
+    if artifacts:
+        finish += (f"截圖放在工作目錄裡符合 {'、'.join(f'`{p}`' for p in artifacts)} 的位置（最多 {ARTIFACT_FILES} 張 PNG），"
+                   "`done` 會另外交回，不算進改動；")
+    cur = {"id": task_id, "kind": kind, "lease": lease, "nonce": head["nonce"], "attempt": attempt, "dir": str(base),
+           "repo": str(repo_dir) if repo_dir else None, "sha": body.get("sha"), "schema": schema is not None, "artifacts": artifacts,
+           "claimed_at": time.time(), "lease_seconds": lease_seconds, "tools": tools}
+    save_current(cur)
+    start_beat()  # 第一次裝工具可能比租約久，先開始續租
+    if tools is not None:
+        try:
+            T.security.prepare_tools(T.HOME, tools)
+            where += (f"\n`task-exec` 的唯讀工具有 {'、'.join(sorted({item['kind'] for item in tools}))}（{T.security.TOOLS_MOUNT}，已設 PATH 和環境變數）。"
+                      "每次都開新的斷網沙盒，要一起開著的程式（例如網頁伺服器和瀏覽器）放在同一個 `task-exec bash -c '…'` 裡。")
+        except (OSError, ValueError) as e:
+            where += f"\n這張要的工具沒裝好（{str(e)[:300]}），`task-exec` 每次會再試一次；還是不行、又少不了它就放棄這張。"
     (base / "TASK.md").write_text(TASK_RULES.format(id=task_id, kind=kind, attempt=attempt, where=where, finish=finish, me=T.ME,
                                                     hours=AGENT_MAX_SECONDS // 3600) + prompt.strip() + "\n")
-    cur = {"id": task_id, "kind": kind, "lease": lease, "nonce": head["nonce"], "attempt": attempt, "dir": str(base),
-           "repo": str(repo_dir) if repo_dir else None, "sha": body.get("sha"), "schema": schema is not None,
-           "claimed_at": time.time(), "lease_seconds": lease_seconds}
-    save_current(cur)
-    start_beat()
     T.write_status(agent_task=task_id)
     return cur
 
@@ -188,7 +210,12 @@ def task_exec(argv: list[str]) -> int:
         print("tower: task-exec 需要有效租約、快照工作目錄及指令", file=sys.stderr)
         return 2
     repo = Path(cur["repo"])
-    cmd, outer = T.security.job_command(T.HOME, repo, argv, {})
+    try:  # 用領單時驗過的清單，快取被擠掉就重裝
+        tools = T.security.prepare_tools(T.HOME, cur["tools"]) if cur.get("tools") is not None else None
+    except (OSError, ValueError) as e:
+        print(f"tower: 工具沒裝好：{e}", file=sys.stderr)
+        return 70
+    cmd, outer = T.security.job_command(T.HOME, repo, argv, {}, tools)
     return subprocess.run(cmd, cwd=repo, env=outer).returncode
 
 
@@ -241,7 +268,17 @@ def agent_done(argv: list[str]) -> int:
         if cur.get("repo"):
             repo_dir = Path(cur["repo"])
             T.git(repo_dir, "add", "-A")
-            payload = T.git(repo_dir, "diff", "--cached", "--binary", "tower-head").stdout
+            try:
+                shots = T.security.artifact_names(repo_dir, cur.get("artifacts") or [], ARTIFACT_FILES)
+                if shots:  # 截圖另外交，不進改動包
+                    T.git(repo_dir, "reset", "-q", "tower-head", "--", *(f":(literal){path.as_posix()}" for path in shots))
+                payload = T.git(repo_dir, "diff", "--cached", "--binary", "tower-head").stdout
+                if shots:
+                    payload, extra = T.pack_artifacts(repo_dir, cur["artifacts"], payload)
+                    header.update(extra)
+            except T.security.ArtifactLimit as e:
+                print(f"tower: 截圖太多或太大（{e}），最多 {ARTIFACT_FILES} 張；刪掉一些再跑 done")
+                return 1
         else:
             report = base / "report.md"
             try:

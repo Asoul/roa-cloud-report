@@ -18,6 +18,7 @@ import tarfile
 import tempfile
 import threading
 import sys
+from concurrent.futures import ThreadPoolExecutor
 import zipfile
 from urllib.parse import urlsplit
 
@@ -67,8 +68,7 @@ class ArtifactLimit(Exception):
     """建置產物超過封存預算。"""
 
 
-def pack_artifacts(repo_dir: Path, patterns: list, log_tail: bytes, max_files: int, max_content: int, max_payload: int) -> tuple[bytes, dict]:
-    """build 的產物（照 glob，只收 repo 裡的一般檔案）和 log 打成 tar.gz；header 列每個產物的路徑、大小、SHA-256。"""
+def artifact_names(repo_dir: Path, patterns: list, max_files: int) -> list[Path]:
     names = set()
     for pattern in filter(safe_glob, patterns):
         for path in repo_dir.glob(pattern):
@@ -76,13 +76,19 @@ def pack_artifacts(repo_dir: Path, patterns: list, log_tail: bytes, max_files: i
                 names.add(path.relative_to(repo_dir))
                 if len(names) > max_files:
                     raise ArtifactLimit("建置產物檔案數超過上限")
+    return sorted(names)
+
+
+def pack_artifacts(repo_dir: Path, patterns: list, log_tail: bytes, max_files: int, max_content: int, max_payload: int) -> tuple[bytes, dict]:
+    """build 的產物（照 glob，只收 repo 裡的一般檔案）和 log 打成 tar.gz；header 列每個產物的路徑、大小、SHA-256。"""
+    names = artifact_names(repo_dir, patterns, max_files)
     remaining = max_content - len(log_tail)
     items, out = [], io.BytesIO()
     with tarfile.open(fileobj=out, mode="w:gz") as tar:
         info = tarfile.TarInfo("build.log")
         info.size = len(log_tail)
         tar.addfile(info, io.BytesIO(log_tail))
-        for relative in sorted(names):
+        for relative in names:
             with ExitStack() as stack:
                 try:
                     stream = stack.enter_context(open_regular_beneath(repo_dir, relative))
@@ -471,16 +477,51 @@ def is_native_workspace(work: Path) -> bool:
 
 TOOLS_MOUNT = "/opt/roa-tools"  # body.tools 在沙盒裡的位置（唯讀）；python、go、node 的 bin 排在 PATH 最前面
 TOOL_HOSTS = {"python": {"github.com"}, "wheel": {"files.pythonhosted.org"}, "go": {"proxy.golang.org"}, "node": {"nodejs.org"},
-              "gomod": {"proxy.golang.org"}, "deb": {"archive.ubuntu.com", "security.ubuntu.com"}}
+              "gomod": {"proxy.golang.org"}, "npm": {"registry.npmjs.org"}, "chromium": {"storage.googleapis.com"}, "deb": {"archive.ubuntu.com", "security.ubuntu.com"}}
 # GOPROXY 的大寫字母編成 ! 加小寫字母，模組各段與版本都不能以點開頭。
 GOMOD_URL = re.compile(r"https://proxy\.golang\.org/(?:(?!\.)(?:[a-z0-9~_.-]|![a-z])+/)+@v/(?!\.)(?:[a-z0-9~_.+-]|![a-z])+\.(?:zip|mod)")
+# npm：package-lock.json 列的套件 tgz，照 npm 快取的內容定址格式放 <工具目錄>/npm/sha512/xx/yy/<其餘>，沙盒裡 npm ci 離線取用、照 lock 的 integrity 再驗一次
+NPM_URL = re.compile(r"https://registry\.npmjs\.org/(?:@[a-z0-9~_-][a-z0-9~._-]*/)?[A-Za-z0-9~_-][A-Za-z0-9~._-]*/-/[A-Za-z0-9~_-][A-Za-z0-9~._+-]*\.tgz", re.ASCII)
+# chromium：Playwright 用的 headless shell。Playwright CDN 自己也是轉到這個網址；Claude 雲端的白名單有 storage.googleapis.com、沒有 cdn.playwright.dev
+CHROMIUM_URL = re.compile(r"https://storage\.googleapis\.com/chrome-for-testing-public/[0-9]+(?:\.[0-9]+){3}/linux64/chrome-headless-shell-linux64\.zip", re.ASCII)
+CHROMIUM_TOP = "chrome-headless-shell-linux64"
+URL_FORMAT = {"gomod": GOMOD_URL, "npm": NPM_URL, "chromium": CHROMIUM_URL}
+ITEM_KEYS = {"npm": {"kind", "url", "sha512"}, "chromium": {"kind", "url", "sha256", "revision"}}  # 其他類是 kind、url、sha256
+# 沙盒裡的 /tmp 是 bwrap 每次指令新開的 tmpfs，別的程序和帳號碰不到
+NPM_CACHE = "/tmp/roa-npm"  # shared-tmp: ok bwrap 每次新開的 tmpfs
+FONT_CACHE = "/tmp/fontconfig"  # shared-tmp: ok bwrap 每次新開的 tmpfs
+# npm 要能寫快取目錄（file: 依賴、暫存、log），所以在沙盒裡建目錄、每個套件檔連到唯讀的工具目錄，再跑原本的指令
+NPM_SETUP = ('/usr/bin/mkdir -p "$npm_config_cache/_cacache" && /usr/bin/cp -rs --no-preserve=mode ' + TOOLS_MOUNT
+             + '/npm "$npm_config_cache/_cacache/content-v2" && exec "$@"')
+NPM_ENV = {"npm_config_cache": NPM_CACHE, "npm_config_offline": "true", "npm_config_audit": "false", "npm_config_fund": "false",
+           "npm_config_update_notifier": "false"}
+CHROMIUM_ENV = {"PLAYWRIGHT_BROWSERS_PATH": f"{TOOLS_MOUNT}/chromium", "FONTCONFIG_FILE": f"{TOOLS_MOUNT}/chromium/fonts.conf",
+                "TZ": "Asia/Taipei"}  # 圖上的時間和 Mini 上看到的一樣
+# 沙盒看不到 /etc/fonts，自己寫：別名、沒寫字族時用黑體、不用點陣中文
+FONTS_CONF = f"""<?xml version="1.0"?>
+<!DOCTYPE fontconfig SYSTEM "fonts.dtd">
+<fontconfig>
+<dir>/usr/share/fonts</dir><cachedir>{FONT_CACHE}</cachedir>
+<match target="pattern"><test qual="all" name="family" compare="not_eq"><string>sans-serif</string></test>
+<test qual="all" name="family" compare="not_eq"><string>serif</string></test>
+<test qual="all" name="family" compare="not_eq"><string>monospace</string></test>
+<edit name="family" mode="append_last"><string>sans-serif</string></edit></match>
+""" + "".join(f"<alias><family>{name}</family><prefer>{''.join(f'<family>{font}</family>' for font in fonts)}</prefer></alias>\n" for name, fonts in (
+    ("sans-serif", ("Liberation Sans", "Noto Sans CJK TC", "WenQuanYi Zen Hei")), ("system-ui", ("Liberation Sans", "Noto Sans CJK TC", "WenQuanYi Zen Hei")),
+    ("serif", ("Liberation Serif", "Noto Serif CJK TC")), ("monospace", ("Liberation Mono", "Noto Sans Mono CJK TC")),
+)) + """<match target="font"><edit name="embeddedbitmap" mode="assign"><bool>false</bool></edit>
+<edit name="antialias" mode="assign"><bool>true</bool></edit><edit name="hintstyle" mode="assign"><const>hintslight</const></edit></match>
+</fontconfig>
+"""
 ORDER = tuple(TOOL_HOSTS)
 RUNTIMES = ("python", "go", "node")  # 各最多一份，裝在 <工具目錄>/<類型>
+NO_REDIRECT = ("node", "npm", "chromium")
 PYTHON_REDIRECT_HOSTS = TOOL_HOSTS["python"] | {"release-assets.githubusercontent.com"}
 GO_REDIRECT_HOSTS = {"storage.googleapis.com"}  # proxy.golang.org 的大檔轉到 GCS 的簽名網址
 TOOL_BYTES, TOOLSETS_KEPT = 1 << 30, 3  # 每份清單含快取命中的檔案，保留最近用過的幾份
-TOOL_ITEMS, GOMOD_ITEMS = 64, 448  # 項數上限：gomod 以外、gomod
-FILES_KEPT = 3 << 30  # 下載檔的內容定址快取（<工具>/files/<sha256>）：換工具清單（例如換 repo 的 gomod）不用重下 runtime
+TOOL_ITEMS, BULK_ITEMS = 64, {"gomod": 448, "npm": 1024}  # 項數上限：其他類合計、gomod、npm
+NPM_FILE_BYTES = 128 << 20  # 每個 npm 下載保留的額度
+FILES_KEPT = 3 << 30  # 下載檔的內容定址快取（<工具>/files/<雜湊>）：換工具清單不用重下 runtime
 
 
 def _tool_url_allowed(url: str, hosts: set[str]) -> bool:
@@ -488,27 +529,34 @@ def _tool_url_allowed(url: str, hosts: set[str]) -> bool:
     return bool(origin and origin[1].lower() in hosts and not re.search(r"[^!-~]|\\", url))
 
 
+def _digest(item: dict) -> str:
+    return item["sha512"] if item["kind"] == "npm" else item["sha256"]
+
+
 def tool_list(tools) -> list[dict]:
-    """body.tools（Mini 簽過）：[{kind, url, sha256}]，各類只收固定的 HTTPS 站，python、go、node 各最多一個，wheel 要有 python。"""
+    """body.tools（Mini 簽過）：[{kind, url, sha256}]（npm 是 sha512，chromium 另帶 Playwright 的 revision），各類只收固定的 HTTPS 站；
+    python、go、node、chromium 各最多一個，wheel 要有 python、gomod 要有 go、npm 要有 node。"""
     if sys.platform != "linux":
         raise ValueError("tools 只在 Linux 準備")
     if not isinstance(tools, list) or not tools:
         raise ValueError("tools 要是非空的清單")
     for item in tools:
-        if (not isinstance(item, dict) or set(item) != {"kind", "url", "sha256"}
-                or not all(isinstance(value, str) for value in item.values())
-                or item["kind"] not in TOOL_HOSTS or not _tool_url_allowed(item["url"], TOOL_HOSTS[item["kind"]])
-                or (item["kind"] == "gomod" and not GOMOD_URL.fullmatch(item["url"]))
-                or not re.fullmatch(r"[0-9a-f]{64}", item["sha256"])):
+        if (not isinstance(item, dict) or not all(isinstance(value, str) for value in item.values())
+                or item.get("kind") not in TOOL_HOSTS or set(item) != ITEM_KEYS.get(item["kind"], {"kind", "url", "sha256"})
+                or not _tool_url_allowed(item["url"], TOOL_HOSTS[item["kind"]])
+                or (item["kind"] in URL_FORMAT and not URL_FORMAT[item["kind"]].fullmatch(item["url"]))
+                or not re.fullmatch(r"[0-9a-f]{128}" if item["kind"] == "npm" else r"[0-9a-f]{64}", _digest(item))
+                or not re.fullmatch(r"[0-9]{1,8}", item.get("revision", "0"), re.ASCII)):
             raise ValueError("工具項目的類型、網址或雜湊不對")
     kinds = [item["kind"] for item in tools]
-    if len(kinds) - kinds.count("gomod") > TOOL_ITEMS or kinds.count("gomod") > GOMOD_ITEMS:
-        raise ValueError(f"tools 最多 {TOOL_ITEMS} 項加 {GOMOD_ITEMS} 項 gomod")
-    if any(kinds.count(kind) > 1 for kind in RUNTIMES) or ("wheel" in kinds and "python" not in kinds) or ("gomod" in kinds and "go" not in kinds):
-        raise ValueError("tools 的 python、go、node 各最多一個，有 wheel 就要有 python，有 gomod 就要有 go")
-    gomods = [item["url"] for item in tools if item["kind"] == "gomod"]
-    if len(set(gomods)) != len(gomods):
-        raise ValueError("gomod 有重複的網址")
+    bulk = [item["url"] for item in tools if item["kind"] in BULK_ITEMS]
+    if len(kinds) - len(bulk) > TOOL_ITEMS or any(kinds.count(kind) > most for kind, most in BULK_ITEMS.items()):
+        raise ValueError(f"tools 最多 {TOOL_ITEMS} 項，另加 {BULK_ITEMS['gomod']} 項 gomod、{BULK_ITEMS['npm']} 項 npm")
+    needs = {"wheel": "python", "gomod": "go", "npm": "node"}
+    if any(kinds.count(kind) > 1 for kind in (*RUNTIMES, "chromium")) or any(k in kinds and need not in kinds for k, need in needs.items()):
+        raise ValueError("tools 的 python、go、node、chromium 各最多一個，有 wheel 就要有 python，有 gomod 就要有 go，有 npm 就要有 node")
+    if len(set(bulk)) != len(bulk):
+        raise ValueError("gomod、npm 有重複的網址")
     return tools
 
 
@@ -529,16 +577,16 @@ def _fetch_tool(item: dict, dest: Path, budget: int) -> int:
             raise OSError(f"{dest.name} 下載失敗或超過大小上限（curl {done.returncode}）")
         status, _, url = done.stdout.decode("ascii").partition("\n")
         if status == "200":
-            _verify_tool(dest, item["sha256"])
+            _verify_tool(dest, _digest(item))
             return downloaded
-        if kind == "node" or status not in ("301", "302", "303", "307", "308") or not _tool_url_allowed(url, hosts):
+        if kind in NO_REDIRECT or status not in ("301", "302", "303", "307", "308") or not _tool_url_allowed(url, hosts):
             raise OSError(f"{dest.name} 轉址不符（HTTP {status}）")
         dest.unlink(missing_ok=True)
     raise OSError(f"{dest.name} 轉址過多")
 
 
 def _verify_tool(path: Path, expected: str) -> None:
-    digest = hashlib.sha256()
+    digest = hashlib.sha512() if len(expected) == 128 else hashlib.sha256()
     with open_regular_beneath(path.parent, Path(path.name)) as stream:
         while chunk := stream.read(1 << 20):
             digest.update(chunk)
@@ -608,13 +656,14 @@ def _unpack_runtime(path: Path, tree: Path, kind: str) -> None:
 
 def _fetch_cached(item: dict, dest: Path, files: Path, budget: int) -> int:
     """重驗下載快取或重新下載，回傳這一項占用的清單額度。"""
-    cached = files / item["sha256"]
+    digest = _digest(item)
+    cached = files / digest
     if not cached.is_symlink() and cached.is_file():
         if (size := cached.stat().st_size) > budget:
             raise OSError("工具已達下載大小上限")
         shutil.copyfile(cached, dest)
         try:
-            _verify_tool(dest, item["sha256"])
+            _verify_tool(dest, digest)
             os.utime(cached)
             return size
         except OSError:
@@ -628,19 +677,64 @@ def _fetch_cached(item: dict, dest: Path, files: Path, budget: int) -> int:
 
 def _prune_files(files: Path) -> None:
     kept = 0
-    for path in sorted((p for p in files.iterdir() if re.fullmatch("[0-9a-f]{64}", p.name)), key=lambda p: -p.stat().st_mtime):
+    for path in sorted((p for p in files.iterdir() if re.fullmatch("[0-9a-f]{64}|[0-9a-f]{128}", p.name)), key=lambda p: -p.stat().st_mtime):
         kept += path.stat().st_size
         if kept > FILES_KEPT:
             path.unlink(missing_ok=True)
 
 
-def _place_gomod(got: Path, tree: Path, url: str) -> None:
-    target = tree / "gomod" / urlsplit(url).path[1:]  # tool_list 已驗過 GOPROXY 路徑
-    if target.resolve() != target or target.exists():
-        raise OSError("gomod 路徑有連結或重複的檔")
+def _place_package(got: Path, tree: Path, item: dict) -> None:
+    if item["kind"] == "gomod":
+        target = tree / "gomod" / urlsplit(item["url"]).path[1:]  # tool_list 已驗過 GOPROXY 路徑
+    else:  # npm 不同網址可能共用同一份內容
+        digest = item["sha512"]
+        target = tree / "npm/sha512" / digest[:2] / digest[2:4] / digest[4:]
+    if target.resolve() != target or (item["kind"] == "gomod" and target.exists()):
+        raise OSError(f"{item['kind']} 路徑有連結或重複的檔")
     target.parent.mkdir(parents=True, exist_ok=True)
-    got.rename(target)
+    got.replace(target)
     target.chmod(0o644)
+
+
+def _unpack_chromium(path: Path, tree: Path, revision: str) -> None:
+    """Chrome for Testing 的 headless shell zip：只收那一個頂層資料夾，照 Playwright 的瀏覽器目錄放（chromium_headless_shell-<revision>）。"""
+    root = tree / "chromium"
+    home = root / f"chromium_headless_shell-{revision}"
+    if root.is_symlink() or root.exists():
+        raise OSError("chromium 路徑有連結或重複的檔")
+    with zipfile.ZipFile(path) as pack:
+        if f"{CHROMIUM_TOP}/chrome-headless-shell" not in pack.namelist():
+            raise OSError("chromium 工具包沒有 chrome-headless-shell")
+        for info in pack.infolist():
+            parts, mode = Path(info.filename).parts, info.external_attr >> 16
+            if info.filename.startswith("/") or "\\" in info.filename or ".." in parts or parts[:1] != (CHROMIUM_TOP,) or stat.S_ISLNK(mode):
+                raise OSError("chromium 工具包有不安全的路徑")
+            if info.is_dir():
+                continue
+            target = home.joinpath(*parts)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with pack.open(info) as src, target.open("xb") as out:
+                shutil.copyfileobj(src, out)
+            target.chmod(0o755 if mode & 0o111 else 0o644)
+    (home / "INSTALLATION_COMPLETE").touch()  # Playwright 認這個檔才當裝好了
+    (root / "fonts.conf").write_text(FONTS_CONF)
+
+
+def _fetch_all(ordered: list[dict], work: Path, files: Path) -> None:
+    """先下載、驗好。npm 並行前先按剩餘額度決定批量，避免多個下載各自花掉同一份額度。"""
+    budget, bulk = TOOL_BYTES, []
+    for index, item in enumerate(ordered):
+        dest = work / f"{index}.{item['kind']}"
+        if item["kind"] == "npm":
+            bulk.append((item, dest))
+        else:
+            budget -= _fetch_cached(item, dest, files, budget)
+    with ThreadPoolExecutor(8) as pool:
+        while bulk:
+            count = max(1, min(8, budget // NPM_FILE_BYTES))
+            batch, bulk = bulk[:count], bulk[count:]
+            limit = min(budget, NPM_FILE_BYTES)
+            budget -= sum(pool.map(lambda pair: _fetch_cached(pair[0], pair[1], files, limit), batch))
 
 
 def _install_debs(debs: list[Path]) -> None:
@@ -691,11 +785,11 @@ def prepare_tools(tower_home: Path, tools) -> Path:
             with ExitStack() as stack, tempfile.TemporaryDirectory(prefix=".new-", dir=root) as temporary:
                 stack.callback(_prune_files, files)
                 work = Path(temporary).resolve()
-                tree, budget = work / "tree", TOOL_BYTES
+                tree = work / "tree"
                 tree.mkdir()
+                _fetch_all(ordered, work, files)
                 for index, item in enumerate(ordered):
                     got = work / f"{index}.{item['kind']}"
-                    budget -= _fetch_cached(item, got, files, budget)
                     if item["kind"] == "python":
                         with tarfile.open(got) as tar:
                             tar.extractall(tree, filter="data")
@@ -708,8 +802,10 @@ def prepare_tools(tower_home: Path, tools) -> Path:
                         _unpack_go(got, tree)
                     elif item["kind"] in RUNTIMES:
                         _unpack_runtime(got, tree, item["kind"])
-                    elif item["kind"] == "gomod":
-                        _place_gomod(got, tree, item["url"])
+                    elif item["kind"] in BULK_ITEMS:
+                        _place_package(got, tree, item)
+                    elif item["kind"] == "chromium":
+                        _unpack_chromium(got, tree, item["revision"])
                     else:
                         got.rename(tree / got.name)
                 _install_debs([tree / name for name, _ in debs])
@@ -751,12 +847,15 @@ def job_command(tower_home: Path, repo: Path, argv: list[str], extra: dict, tool
             extra = {"DEVELOPER_DIR": "/Library/Developer/CommandLineTools", **extra}
     if any(tower_home.resolve().is_relative_to(Path(path).resolve()) for path in system):
         raise ValueError("Tower 憑證目錄不可放在要給任務讀取的工具目錄")
-    env = {"PATH": SYSTEM_PATH, "LANG": "C", **extra,
+    npm = tools is not None and (tools / "npm").is_dir()
+    env = {"PATH": SYSTEM_PATH, "LANG": "C", **(NPM_ENV if npm else {}),
+           **(CHROMIUM_ENV if tools is not None and (tools / "chromium").is_dir() else {}), **extra,
            "HOME": str(home), "TMPDIR": str(tmp), "XDG_CONFIG_HOME": str(home / ".config"), "GIT_CONFIG_NOSYSTEM": "1"}
     if tools is not None and (bins := [f"{TOOLS_MOUNT}/{kind}/bin" for kind in RUNTIMES if (tools / kind / "bin").is_dir()]):
         env["PATH"] = ":".join([*bins, env["PATH"]])
     # Only the inner process sees task-specified loader/shell variables.
-    command = ["/usr/bin/env", "-i", *(f"{k}={v}" for k, v in env.items()), *argv]
+    command = ["/usr/bin/env", "-i", *(f"{k}={v}" for k, v in env.items()),
+               *(["/bin/sh", "-c", NPM_SETUP, "sh"] if npm else []), *argv]
     outer = {"PATH": "/usr/bin:/bin"}
     if sys.platform == "linux" and os.access("/usr/bin/bwrap", os.X_OK):
         flags = ["/usr/bin/bwrap", "--unshare-all", "--die-with-parent", "--new-session", "--cap-drop", "ALL",
@@ -767,6 +866,12 @@ def job_command(tower_home: Path, repo: Path, argv: list[str], extra: dict, tool
                 flags += ["--symlink", os.readlink(path), name]
             elif path.exists():
                 flags += ["--ro-bind", name, name]
+        # 斷網沙盒只有 127.0.0.1：給固定內容的 hosts，localhost 才解得到；不掛主機那份（有 runner 的主機名稱）
+        hosts = work / "job-hosts"
+        if hosts.is_symlink():
+            raise ValueError("任務暫存目錄不合法")
+        hosts.write_text("127.0.0.1 localhost\n")
+        flags += ["--ro-bind", str(hosts), "/etc/hosts"]
         for path in (src, home, tmp):
             flags += ["--bind", str(path), str(path)]
         if tools is not None:

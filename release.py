@@ -300,7 +300,7 @@ def publish(tower, args: list[str]) -> int:
         print("tower: 這些 Mini 不會收，先改掉再發：\n- " + "\n- ".join(found[:30]), file=sys.stderr)
         return 1
     if not checked:
-        print("tower: 還沒送出。送出前先照這份清單查這版的改動（審查擋下就要改了重送、整包重審）：\n" + checklist()
+        print("tower: 還沒送出。請照清單自查。重送會沿用未改段落的判決，同專案連退 3 包就停送。\n" + checklist()
               + "查完、改掉有問題的地方，再加 --checked 跑同一個指令送出。")
         return 3
     header = {"kind": "release", "project": project, "version": version, "deploy": "production" if production else "preview",
@@ -318,7 +318,7 @@ def publish(tower, args: list[str]) -> int:
     tower.log(f"發版送出 {project} {version}（{len(entries)} 個檔，{len(sealed)} bytes）：{blob}")
     print(f"tower: 已加密送出 {project} {version}（{len(entries)} 個檔，{len(sealed)} bytes），編號 {blob}。")
     print(f"下一步：Mini 約 10～30 分鐘內審核、存 GitHub、部署；執行 `{sys.executable} {Path(tower.__file__).resolve()} replies --wait 8`"
-          " 看結果（沒有就再跑一次，收到「已上線」或「沒過」為止）。")
+          " 看結果。尚無回覆或只收到「審核中」就再查。收到「停送」等 Mini 通知恢復，其他退件照原因修正。已上線、已上測試網址或 Mini 發不出去都不用重送。")
     return 0
 
 

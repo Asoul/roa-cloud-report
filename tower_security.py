@@ -465,10 +465,11 @@ def is_native_workspace(work: Path) -> bool:
 
 
 TOOLS_MOUNT = "/opt/roa-tools"  # body.tools 在沙盒裡的位置（唯讀）；python、go、node 的 bin 排在 PATH 最前面
-TOOL_HOSTS = {"python": {"github.com"}, "wheel": {"files.pythonhosted.org"}, "go": {"dl.google.com"}, "node": {"nodejs.org"},
+TOOL_HOSTS = {"python": {"github.com"}, "wheel": {"files.pythonhosted.org"}, "go": {"proxy.golang.org"}, "node": {"nodejs.org"},
               "deb": {"archive.ubuntu.com", "security.ubuntu.com"}}
 RUNTIMES = ("python", "go", "node")  # 各最多一份，裝在 <工具目錄>/<類型>
 PYTHON_REDIRECT_HOSTS = TOOL_HOSTS["python"] | {"release-assets.githubusercontent.com"}
+GO_REDIRECT_HOSTS = {"storage.googleapis.com"}  # proxy.golang.org 的大檔轉到 GCS 的簽名網址
 TOOL_BYTES, TOOLSETS_KEPT = 1 << 30, 3  # 一份工具下載總量上限；留最近用過的幾份
 
 
@@ -497,7 +498,7 @@ def tool_list(tools) -> list[dict]:
 
 def _fetch_tool(item: dict, dest: Path, budget: int) -> int:
     url, kind = item["url"], item["kind"]
-    hosts = PYTHON_REDIRECT_HOSTS if kind == "python" else TOOL_HOSTS[kind]
+    hosts = {"python": PYTHON_REDIRECT_HOSTS, "go": GO_REDIRECT_HOSTS}.get(kind, TOOL_HOSTS[kind])
     downloaded = 0
     for _ in range(6):
         if downloaded >= budget:
@@ -514,7 +515,7 @@ def _fetch_tool(item: dict, dest: Path, budget: int) -> int:
         if status == "200":
             _verify_tool(dest, item["sha256"])
             return downloaded
-        if kind in ("go", "node") or status not in ("301", "302", "303", "307", "308") or not _tool_url_allowed(url, hosts):
+        if kind == "node" or status not in ("301", "302", "303", "307", "308") or not _tool_url_allowed(url, hosts):
             raise OSError(f"{dest.name} 轉址不符（HTTP {status}）")
         dest.unlink(missing_ok=True)
     raise OSError(f"{dest.name} 轉址過多")
@@ -551,8 +552,33 @@ def _unpack_wheel(path: Path, site: Path) -> None:
             target.chmod(0o755 if (info.external_attr >> 16) & 0o111 else 0o644)
 
 
+GO_TOOLCHAIN = re.compile(r"golang\.org/toolchain@v0\.0\.1-go[0-9a-z.]+\.linux-amd64/", re.ASCII)
+
+
+def _unpack_go(path: Path, tree: Path) -> None:
+    """將 Go 工具鏈模組 zip 解到全新的 go 目錄，還原 bin/、pkg/tool/ 的執行權限。"""
+    with zipfile.ZipFile(path) as pack:
+        names = pack.namelist()
+        prefix = "/".join(names[0].split("/", 2)[:2]) + "/" if names else ""
+        if not GO_TOOLCHAIN.fullmatch(prefix) or f"{prefix}bin/go" not in names:
+            raise OSError("go 工具包不是 proxy.golang.org 的工具鏈模組")
+        (tree / "go").mkdir()
+        for info in pack.infolist():
+            rest = info.filename[len(prefix):]
+            parts = Path(rest).parts
+            if not info.filename.startswith(prefix) or "\\" in rest or rest.startswith("/") or ".." in parts:
+                raise OSError("go 工具包有不安全的路徑")
+            if info.is_dir() or not parts:
+                continue
+            target = tree.joinpath("go", *parts)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with pack.open(info) as src, target.open("xb") as out:
+                shutil.copyfileobj(src, out)
+            target.chmod(0o755 if parts[0] == "bin" or parts[:2] == ("pkg", "tool") else 0o644)
+
+
 def _unpack_runtime(path: Path, tree: Path, kind: str) -> None:
-    """go、node 的官方 tar.gz：只有一個頂層資料夾、裡面有 bin/<kind>，解開後改名成 <kind>。"""
+    """node 的官方 tar.gz：只有一個頂層資料夾、裡面有 bin/<kind>，解開後改名成 <kind>。"""
     stage = tree / f".{kind}"
     stage.mkdir()
     with tarfile.open(path) as tar:
@@ -620,6 +646,8 @@ def prepare_tools(tower_home: Path, tools) -> Path:
                             raise OSError("python 工具包不是 install_only 的格式")
                     elif item["kind"] == "wheel":
                         _unpack_wheel(got, sites[0])
+                    elif item["kind"] == "go":
+                        _unpack_go(got, tree)
                     elif item["kind"] in RUNTIMES:
                         _unpack_runtime(got, tree, item["kind"])
                     else:

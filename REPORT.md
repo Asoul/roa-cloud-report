@@ -1,6 +1,6 @@
 # Roa Tower：只回報 token 用量
 
-拿到回報 token 和安裝雜湊後，照下面做，中間不用問人。`{{TOWER_URL}}` 是發這頁的 Tower。這台已有能寫 `transcript` 的派工或發版 key 時，保留原 key，只做第 1、3 步。第 2 步會覆寫原 key。要替別台申請時，直接看「小弟在另一台雲端機器時」。
+拿到回報 token 和安裝雜湊後，照下面做。這台若已有 `{{TOWER_URL}}` 發的派工或發版 key，且能寫 `transcript`，保留原 key，只做第 1、3 步。第 2 步會覆寫原 key。要替別台申請時，直接看「小弟在另一台雲端機器時」。
 
 ## 這是什麼、可以不做
 
@@ -42,7 +42,7 @@ python3 ~/.claude/cloud-inbox/report.py send; python3 ~/.claude/cloud-inbox/repo
 
 ## 小弟在另一台雲端機器時
 
-- **能領任務且能寫 `transcript` 的主串**等每台新開或尚未回報的機器準備好，再執行 `python3 ~/.roa-tower/tower.py report-token`，把最後一行原封不動交給那一台，新開的放進第一句話。一張一台，預設 10 分鐘，最長 30 分鐘（`--ttl 1800`），Tower 自訂每帳號每 UTC 日最多 60 張。舊版主串沒有這個指令時，用 Mini 提供的新雜湊照第 1 步更新。只更新派工程式時，在 `sh` 指令末尾加 `--no-report`。
+- **能領任務且能寫 `transcript` 的主串**等尚未回報的機器準備好，再執行 `python3 ~/.roa-tower/tower.py report-token`。成功時把最後一行原封不動交給那台，新開的放進第一句話。一張一台，預設 10 分鐘（`--ttl` 可指定 30 到 1800 秒），Tower 自訂每帳號每 UTC 日最多 60 張。主串的報到 key 剩 6 天內會嘗試續期，仍剩不到一天會收到 `key_expiring`。舊版主串缺少指令時，用 Mini 給的新雜湊照第 1 步更新，`sh` 後加 `--no-report` 只更新派工程式。若 Worker 回的是派工 token，指令會失敗且不顯示 token，待該站更新後再申請。
 - **只回報的機器**不能發 token。第 2 步顯示「這張 token 用完了」就不要轉，請主串替其他機器申請。只有 Mini 發的多次 token 可以轉貼原句（最長 2 小時，合計最多 30 次）。「還能給 N 台用」是報到當時所有機器合計剩下的次數，每台各換一把 key。
 
 ## 這樣安全嗎（照實說）

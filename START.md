@@ -24,7 +24,7 @@ sh ~/roa-install.sh {{TOWER_URL}} --no-report
 
 ### install.sh 會裝的 hook（可以不裝）
 
-這台有 Claude Code（有 `~/.claude` 或 `claude` 指令）時，install.sh 會把 `report.py`、`tower_security.py` 放到 `~/.claude/cloud-inbox/`，在 `~/.claude/settings.json` 加 `Stop` 和 `SessionEnd` hook，每輪結束在背景跑一次。`tower.py` 的背景 loop 也每 10 分鐘叫它送一次，即使 agent 在等工作也能回報。超過每日額度時，`report.py retry` 會在背景約每小時補送，最多 26 小時。
+這台有 Claude Code（有 `~/.claude` 或 `claude` 指令）時，install.sh 會把 `report.py`、`tower_security.py` 放到 `~/.claude/cloud-inbox/`，在 `~/.claude/settings.json` 加 `Stop` 和 `SessionEnd` hook，每輪結束在背景跑一次。`tower.py` 的背景 loop 也每 10 分鐘叫它送一次，即使 agent 在等工作也能回報。暫存滿了、Mini 還沒收走時，`report.py retry` 會在背景每 10 到 15 分鐘補送，最多 72 小時。
 
 - 送什麼：這台 `~/.claude/projects` 底下所有對話紀錄（`.jsonl`，含子 agent）上次送完之後新增的完整行。內容是對話原文（訊息、工具呼叫和輸出），不只是 token 數字。
 - 怎麼送：用 Mini 的 age 公鑰（`report.py` 的 `PUBLIC_KEY`）加密後送到這個 Tower。Tower 只存密文，只有 Mini 的私鑰解得開；Mini 解開後存一份副本，用來統計 token 用量和 Tower 等工作時的空轉次數。

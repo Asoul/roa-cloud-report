@@ -9,9 +9,10 @@ import os
 from pathlib import Path
 import pwd
 import re
+import socket
 import stat
 import subprocess
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 import shutil
 import tarfile
 import tempfile
@@ -174,9 +175,14 @@ SYSTEM_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
 
 def native_user():
-    name = os.environ.get("TOWER_JOB_USER")
-    if sys.platform != "darwin" or not name:
+    """TOWER_JOB_USER；沒設時，一次性 Mac（disposable_mac）才讀 ensure_job_user 寫的 <TOWER_HOME>/job-user。"""
+    if sys.platform != "darwin":
         return None
+    name = os.environ.get("TOWER_JOB_USER") or (configured_job_user() if disposable_mac() else "")
+    return checked_job_user(name) if name else None
+
+
+def checked_job_user(name: str):
     if not re.fullmatch(r"[a-z_][a-z0-9_-]{0,30}", name):
         raise ValueError("TOWER_JOB_USER 名稱不合法")
     user = pwd.getpwnam(name)
@@ -184,6 +190,141 @@ def native_user():
     if user.pw_uid in (0, os.geteuid()) or privileged.intersection(os.getgrouplist(name, user.pw_gid)):
         raise ValueError("TOWER_JOB_USER 須為與 runner 分開的非管理員帳號")
     return user
+
+
+# 一次性雲端 Mac（Grok 的 macOS VM）自己建的任務帳號。實體機（Mini、MBP）不在 VM 裡，一律不建、不碰 sudo。
+JOB_USER_NAME = "roatowerjob"
+JOB_SUDOERS = "/etc/sudoers.d/roa-tower-job"
+GROK_MAC = ("lume", "Grok-Build")  # Grok 雲端 Mac 映像的 runner 帳號與主機名稱開頭
+
+
+def _tower_home() -> Path:
+    return Path(os.environ.get("TOWER_HOME") or Path.home() / ".roa-tower")
+
+
+def _sysctl(name: str) -> str:
+    try:
+        done = subprocess.run(["/usr/sbin/sysctl", "-n", name], capture_output=True, text=True, timeout=10)
+        return done.stdout.strip() if done.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def disposable_mac() -> bool:
+    """一次性雲端 Mac：在 VM 裡（kern.hv_vmm_present 是 1；實體 Mac 是 0），而且 ROA_DISPOSABLE_VM=1 或是 Grok 的映像。"""
+    if sys.platform != "darwin" or _sysctl("kern.hv_vmm_present") != "1":
+        return False
+    if os.environ.get("ROA_DISPOSABLE_VM") == "1":
+        return True
+    return pwd.getpwuid(os.geteuid()).pw_name == GROK_MAC[0] and socket.gethostname().startswith(GROK_MAC[1])
+
+
+def configured_job_user() -> str:
+    try:
+        name = private_text(_tower_home() / "job-user")
+    except (OSError, ValueError):
+        return ""
+    return name if name == JOB_USER_NAME else ""
+
+
+def ensure_job_user(log=print) -> str | None:
+    """一次性 Mac 才做（install.sh、loop 啟動時叫，可重跑）：建不能登入的非管理員帳號 JOB_USER_NAME、sudoers 只准這個
+    runner 切過去、runner 家目錄收成 0700，再用那個帳號驗 Xcode 與 CoreSimulator；全過才寫 <TOWER_HOME>/job-user。
+    回傳帳號名；設了 TOWER_JOB_USER、不是一次性 Mac 或沒做成回 None（沒做成時模擬器任務照舊交回 Mini）。不丟例外。"""
+    if os.environ.get("TOWER_JOB_USER") or not disposable_mac():
+        return None
+    home = _tower_home()
+    marker, wrote_sudoers = home / "job-user", False
+    try:
+        if home.is_symlink():
+            raise ValueError("TOWER_HOME 不可為符號連結")
+        home.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(home, 0o700)
+        user = _create_job_user(log)
+        wrote_sudoers = True
+        _verify_job_user(user)
+        with tempfile.NamedTemporaryFile(mode="w", dir=home, prefix=".job-user.", delete=False) as fh:
+            tmp = Path(fh.name)
+            try:
+                fh.write(JOB_USER_NAME + "\n")
+                fh.flush()
+                os.replace(tmp, marker)
+            finally:
+                tmp.unlink(missing_ok=True)
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError) as e:
+        if not home.is_symlink():
+            with suppress(OSError):
+                marker.unlink(missing_ok=True)
+        if wrote_sudoers:
+            with suppress(OSError, subprocess.SubprocessError):
+                _root("/bin/rm", "-f", JOB_SUDOERS)
+        detail = getattr(e, "stderr", b"") or b""
+        detail = detail.decode(errors="replace") if isinstance(detail, bytes) else str(detail)
+        log(f"任務帳號沒設好，模擬器任務交回 Mini：{e} {detail.strip()[:200]}".strip())
+        return None
+    log(f"任務帳號 {JOB_USER_NAME} 設好了：Xcode、模擬器可用，test／build 用它跑")
+    return JOB_USER_NAME
+
+
+def job_user() -> int:
+    """tower.py job-user（install.sh 在 Mac 上叫）：一次性雲端 Mac 建好任務帳號（ensure_job_user）；不是就印一句不動。結束碼都是 0。"""
+    if not disposable_mac():
+        print("tower: 不是一次性雲端 Mac，不建任務帳號（要跑模擬器就自己設 TOWER_JOB_USER）")
+        return 0
+    ensure_job_user(lambda message: print(f"tower: {message}", flush=True))
+    return 0
+
+
+def _root(*argv: str) -> None:
+    subprocess.run(["/usr/bin/sudo", "-n", *argv], check=True, capture_output=True, timeout=120)
+
+
+def _create_job_user(log):
+    runner = pwd.getpwuid(os.geteuid())
+    if not re.fullmatch(r"[a-z_][a-z0-9_-]{0,30}", runner.pw_name):
+        raise ValueError("runner 帳號名稱不合法")
+    name, home = JOB_USER_NAME, f"/Users/{JOB_USER_NAME}"
+    try:
+        pwd.getpwnam(name)
+    except KeyError:
+        used = {u.pw_uid for u in pwd.getpwall()}
+        uid = next(i for i in range(600, 1000) if i not in used)
+        record = f"/Users/{name}"
+        _root("/usr/bin/dscl", ".", "-create", record)
+        for key, value in (("UniqueID", str(uid)), ("PrimaryGroupID", "20"), ("UserShell", "/bin/zsh"),
+                           ("NFSHomeDirectory", home), ("RealName", "Roa Tower job"), ("Password", "*"), ("IsHidden", "1")):
+            _root("/usr/bin/dscl", ".", "-create", record, key, value)
+        log(f"建了任務帳號 {name}（uid {uid}，非管理員、不能登入）")
+    user = checked_job_user(name)
+    if user.pw_dir != home or Path(home).is_symlink():
+        raise ValueError("任務帳號家目錄不符")
+    os.chmod(runner.pw_dir, 0o700)  # 任務帳號在 staff 群組：runner 家目錄（key、proxy 授權）不給群組讀
+    _root("/usr/bin/install", "-d", "-m", "0700", "-o", name, "-g", "staff", home)
+    with tempfile.TemporaryDirectory() as tmp:
+        rule = Path(tmp) / "roa-tower-job"
+        rule.write_text(f"{runner.pw_name} ALL=({name}) NOPASSWD: ALL\n")
+        _root("/usr/sbin/visudo", "-cf", str(rule))
+        _root("/usr/bin/install", "-m", "0440", "-o", "root", "-g", "wheel", str(rule), JOB_SUDOERS)
+    return user
+
+
+def _verify_job_user(user) -> None:
+    def run(argv: list[str], timeout: int = 300) -> subprocess.CompletedProcess:
+        cmd, env = native_command(user, argv, {})
+        return subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=timeout)
+    if run(["/usr/bin/true"]).returncode:
+        raise OSError("runner 用 sudo -n -u 切不到任務帳號")
+    for private in (Path(pwd.getpwuid(os.geteuid()).pw_dir), _tower_home()):
+        if run(["/bin/ls", str(private)]).returncode == 0:
+            raise OSError(f"任務帳號讀得到 {private}")
+    if run(["/usr/bin/sudo", "-n", "/usr/bin/true"]).returncode == 0:
+        raise OSError("任務帳號能提權")
+    if run(["/usr/bin/xcodebuild", "-version"]).returncode:
+        raise OSError("任務帳號跑不了 xcodebuild")
+    listed = run(["/usr/bin/xcrun", "simctl", "list", "runtimes", "-j"])
+    runtimes = (json.loads(listed.stdout or "{}").get("runtimes") or []) if listed.returncode == 0 else []
+    if not any(r.get("isAvailable") and str(r.get("platform") or r.get("name") or "").startswith("iOS") for r in runtimes):
+        raise OSError(f"任務帳號的 CoreSimulator 沒有可用的 iOS runtime（結束碼 {listed.returncode}）")
 
 
 def native_command(user, argv: list[str], extra: dict) -> tuple[list[str], dict]:

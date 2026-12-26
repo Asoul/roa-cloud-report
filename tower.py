@@ -12,6 +12,7 @@
   tower.py loop     前景一直做，Tower 喊停才結束（給腳本、常駐程序用）
   tower.py once     只領一張、做完就結束（沒任務也結束）
   tower.py status   目前狀態與最近的紀錄
+  tower.py job-user 一次性雲端 Mac（VM 裡，ROA_DISPOSABLE_VM=1 或 Grok 的映像）建任務帳號給模擬器、Xcode 用；loop 啟動時也會做
   tower.py ask      把 stdin 的一段文字加密送給 Mini（提問；Mini 收到後轉給人看，不會即時回）
   tower.py publish <專案> <目錄> …、tower.py replies [--wait 分鐘]
                     發版給 Mini（審過才存 GitHub、部署 Cloudflare）、看 Mini 的回覆；在 release.py（說明見那支檔頭）
@@ -735,6 +736,7 @@ def loop(single: bool = False) -> int:
         return 0
     write_status(state="idle", loop=True, stopped=False, url=URL, pid=os.getpid(), code=code_hash())
     log("loop 開始")
+    security.ensure_job_user(log)  # 一次性雲端 Mac 才建任務帳號（模擬器、Xcode 用）；其他機器不動
     # tower_agent.py 的背景執行緒（Chores：自我更新、送對話紀錄）把程式換成新版時設 restart；只下載 tower.py 來跑 loop 的沒有那支
     restart = agent().start_chores() if not single and (ME.parent / "tower_agent.py").exists() else threading.Event()
     failures = 0
@@ -896,12 +898,11 @@ if __name__ == "__main__":
         if rest[:1] == ["--minutes"] and len(rest) == 2 and re.fullmatch(r"\d+(\.\d+)?", rest[1]) and 0 < float(rest[1]) <= 600:
             sys.exit(hold(float(rest[1])))
         sys.exit(hold(9) if not rest else __doc__)
-    if sys.argv[1:2] in (["publish"], ["replies"]):  # 在同目錄的 release.py：install.sh 先裝好它才換 tower.py
-        sys.path.insert(0, str(ME.parent))
+    if sys.argv[1:2] in (["publish"], ["replies"]):  # 在同目錄的 release.py（檔頭已把這個目錄放進 sys.path）：install.sh 先裝好它才換 tower.py
         import release
         sys.exit(getattr(release, sys.argv[1])(sys.modules[__name__], sys.argv[2:]))
     commands = {"run": agent_run, "loop": loop, "once": lambda: loop(single=True), "status": show_status, "ask": ask,
-                "beat": lambda: agent().agent_beat()}
+                "beat": lambda: agent().agent_beat(), "job-user": lambda: security.job_user()}
     if sys.argv[1:2] == ["task-exec"]:
         sys.exit(agent().task_exec(sys.argv[2:]))
     if len(sys.argv) >= 2 and sys.argv[1] == "done":

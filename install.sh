@@ -16,9 +16,9 @@ TOWER="$HOME/.roa-tower"
 PINS='
 release.py a93bfc04a7b56f170c0074e58f02e4c4e949f38f3db287568076467c5b2638d1
 report.py 3fa4fa90d2c88b4e555b04f70354988acaeb6858528f818337c1322a0001b5cb
-tower.py ab5a10e0c75b03f57fc75d1b0fc201b1aaff9199b92904488dc151a8a861bc55
-tower_agent.py 1cda7b41f7a9b79cd82b5709cfca76364d9371d94481863402dd57e1f5843620
-tower_security.py 04275ab8a4daaabc2258796dbc14258304f97618c79ffee17d15e635eb5cbda4
+tower.py 97c6f4c377d36593664c6efd9133e0d7800cce31a584b99f3df38b04dee7d201
+tower_agent.py bee59660fd3e311f6df404ae1aa156f065f3569c69645200762a659a291faed8
+tower_security.py 19448c53e846c2fe3baff924037d4a4071d546a3343f9b1f7d79261aa0c0b259
 '
 
 sha256() {
@@ -71,6 +71,8 @@ main() {
   fetch tower_agent.py "$TOWER/tower_agent.py" && fetch release.py "$TOWER/release.py" && fetch tower.py "$TOWER/tower.py" || return 1  # tower.py 後換：新的要用 tower_agent.py、release.py
   printf '%s\n' "$URL" > "$TOWER/url"
   echo "roa-tower: tower.py 裝好了（$TOWER/tower.py）"
+  # 一次性雲端 Mac（VM 裡，ROA_DISPOSABLE_VM=1 或 Grok 的映像）建模擬器、Xcode 用的任務帳號；實體 Mac 只印一句、不動
+  [ "$(uname -s)" != Darwin ] || python3 "$TOWER/tower.py" job-user
   [ "$NO_REPORT" != --no-report ] || { echo "roa-tower: 照 --no-report 不裝回報用量的 hook"; return 0; }
   [ -d "$HOME/.claude" ] || command -v claude >/dev/null 2>&1 || return 0
   mkdir -p "$DIR" && chmod 700 "$DIR" || return 1

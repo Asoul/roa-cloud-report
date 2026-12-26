@@ -23,6 +23,8 @@ from typing import Any
 T: Any = None  # 載入這支的 tower.py 模組（tower.py 的 agent() 設）
 AGENT_MAX_SECONDS = 4 * 3600  # agent 任務最多續租這麼久，session 斷了也會放掉，讓別人接
 REPORT = Path(os.environ.get("CLOUD_INBOX_HOME") or Path.home() / ".claude/cloud-inbox") / "report.py"  # install.sh 裝的回報程式
+STOP_RUN = "有設 /loop 或排程重跑這個指令的，先取消它，再停下。不要再執行 run，也不用總結。"
+ENDED = f"Tower 喊停了（例如這台已排定關機），這個 session 可以結束。{STOP_RUN}"
 CHORE_SECONDS = float(os.environ.get("TOWER_CHORE_SECONDS") or 600)  # loop 每隔這麼久送一次對話紀錄、看一次有沒有新版
 FORCE_GAP = float(os.environ.get("TOWER_FORCE_UPDATE_SECONDS") or 300)  # Tower 叫更新時，提早檢查最多這麼久一次
 TASK_RULES = """# Roa Tower 任務 {id}（{kind}，第 {attempt} 次）
@@ -66,36 +68,27 @@ def save_current(cur: dict | None) -> None:
 
 
 def claim_agent() -> dict:
-    """鎖住同一個工作目錄的領件流程，避免覆蓋手上未交的任務。"""
-    directory = agent_dir()
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    directory.chmod(0o700)
-    with (directory / "claim.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        if current := agent_current():
-            if not current.get("lost"):
-                return {"task": current, "stop": False, "wait": 0, "did": None}
-            finish_agent(current, remember_it=False)
-        reply, task = T.claim(T.AGENT_KINDS)
-        if not task:
-            return {"task": None, "stop": bool(reply.get("stop")), "wait": reply.get("wait", 60), "did": None}
-        task_id, lease, nonce = task["id"], task["lease"], None
-        T.log(f"agent 領到 {task_id}（第 {task.get('attempt')} 次）")
-        try:
-            head, body = T.verify(task_id, str(task.get("envelope")), str(reply.get("account") or ""), T.AGENT_KINDS)
-            nonce = head["nonce"]
-            cur = prepare_agent(task_id, lease, head, body, int(task.get("attempt") or 1), float(task.get("lease_seconds") or 300))
-            return {"task": cur, "stop": False, "wait": 0, "did": None}
-        except T.Rejected as e:
-            T.log(f"拒收 {task_id}：{e}")
-            T.with_suppress(lambda: T.call_json("POST", f"/v1/tasks/{task_id}/reject", {"reason": str(e)}, lease))
-            if nonce:
-                T.remember(nonce)
-            shutil.rmtree(directory / task_id, ignore_errors=True)
-            return {"task": None, "stop": False, "wait": 0, "did": f"{task_id} 拒收：{e}"}
-        except T.LeaseLost as e:
-            shutil.rmtree(directory / task_id, ignore_errors=True)
-            return {"task": None, "stop": False, "wait": 0, "did": f"{task_id} 放棄：{e}"}
+    """領一張 agent 任務並準備好工作目錄：{"task": current 或 None, "stop", "wait", "did"}。"""
+    reply, task = T.claim(T.AGENT_KINDS)
+    if not task:
+        return {"task": None, "stop": bool(reply.get("stop")), "wait": reply.get("wait", 60), "did": None}
+    task_id, lease, nonce = task["id"], task["lease"], None
+    T.log(f"agent 領到 {task_id}（第 {task.get('attempt')} 次）")
+    try:
+        head, body = T.verify(task_id, str(task.get("envelope")), str(reply.get("account") or ""), T.AGENT_KINDS)
+        nonce = head["nonce"]
+        cur = prepare_agent(task_id, lease, head, body, int(task.get("attempt") or 1), float(task.get("lease_seconds") or 300))
+        return {"task": cur, "stop": False, "wait": 0, "did": None}
+    except T.Rejected as e:
+        T.log(f"拒收 {task_id}：{e}")
+        T.with_suppress(lambda: T.call_json("POST", f"/v1/tasks/{task_id}/reject", {"reason": str(e)}, lease))
+        if nonce:
+            T.remember(nonce)
+        shutil.rmtree(agent_dir() / task_id, ignore_errors=True)
+        return {"task": None, "stop": False, "wait": 0, "did": f"{task_id} 拒收：{e}"}
+    except T.LeaseLost as e:
+        shutil.rmtree(agent_dir() / task_id, ignore_errors=True)
+        return {"task": None, "stop": False, "wait": 0, "did": f"{task_id} 放棄：{e}"}
 
 
 def prepare_agent(task_id: str, lease: str, head: dict, body: dict, attempt: int, lease_seconds: float) -> dict:
@@ -103,6 +96,8 @@ def prepare_agent(task_id: str, lease: str, head: dict, body: dict, attempt: int
     if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 200_000 or not (schema is None or isinstance(schema, dict)):
         raise T.Rejected(f"{kind} 內容不對")
     base = agent_dir() / task_id
+    base.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    base.parent.chmod(0o700)
     shutil.rmtree(base, ignore_errors=True)
     base.mkdir(mode=0o700)
     repo_dir, where = None, f"這張不需要程式，答案寫進 `{base / 'report.md'}`。"
@@ -133,6 +128,7 @@ def prepare_agent(task_id: str, lease: str, head: dict, body: dict, attempt: int
            "repo": str(repo_dir) if repo_dir else None, "sha": body.get("sha"), "schema": schema is not None,
            "claimed_at": time.time(), "lease_seconds": lease_seconds}
     save_current(cur)
+    start_beat()
     T.write_status(agent_task=task_id)
     return cur
 
@@ -256,8 +252,7 @@ def agent_done(argv: list[str]) -> int:
     try:
         T.submit(cur["id"], cur["lease"], T.seal(header, payload))
     except T.Unauthorized as e:
-        print(f"Tower 不認這台的 key 了（被撤或過期）：{e}。停下，不要重試；跟人說要一張新的報到 token。")
-        return 3
+        return unauthorized(e)
     except T.LeaseLost as e:
         print(f"tower: {e}，這張不用交了。下一步：執行 run --loop")
         return finish_agent(cur, remember_it=False)
@@ -276,7 +271,6 @@ def finish_agent(cur: dict, remember_it: bool) -> int:
 
 
 def print_task(cur: dict) -> int:
-    start_beat()  # VM 恢復後也續租。已在跑的 beat 拿不到同一張任務的鎖會自行結束。
     base = Path(cur["dir"])
     print(f"tower: 手上有一張 {cur['kind']} 任務 {cur['id']}。")
     print(f"說明：{base / 'TASK.md'}" + (f"；工作目錄：{cur['repo']}" if cur.get("repo") else ""))
@@ -285,11 +279,19 @@ def print_task(cur: dict) -> int:
 
 
 def in_hand() -> int | None:
-    """只顯示有效的任務。失效任務由取得領件鎖的程序清掉。"""
+    """手上有 agent 任務就印說明（結束碼 0）；租約沒了的那張收掉。沒有回 None。"""
     cur = agent_current()
     if cur and not cur.get("lost"):
         return print_task(cur)
+    if cur:
+        finish_agent(cur, remember_it=False)
     return None
+
+
+def unauthorized(error: object) -> int:
+    reason = str(error).removesuffix("；請 Asoul 發一張新的報到 token 再報到")  # 背景 loop 的既有 status 格式
+    print(f"Tower 不認這台的 key 了（被撤或過期）：{reason}。{STOP_RUN}恢復時需要新的報到 token。")
+    return 3
 
 
 def ask(quiet: bool = False) -> tuple[int | None, float]:
@@ -297,8 +299,7 @@ def ask(quiet: bool = False) -> tuple[int | None, float]:
     try:
         got = claim_agent()
     except T.Unauthorized as e:
-        print(f"Tower 不認這台的 key 了（被撤或過期）：{e}。停下，不要重試；跟人說要一張新的報到 token。")
-        return 3, 0
+        return unauthorized(e), 0
     except (OSError, subprocess.SubprocessError, ValueError, KeyError) as e:
         got = {"task": None, "stop": False, "wait": 120, "did": f"領 agent 任務出錯：{e}"}
     if got["did"]:
@@ -306,7 +307,7 @@ def ask(quiet: bool = False) -> tuple[int | None, float]:
     if got["task"]:
         return print_task(got["task"]), 0
     if got["stop"]:
-        print("Tower 喊停了，這個 session 可以結束。")
+        print(ENDED)
         return 0, 0
     return None, max(15, min(float(got["wait"] or 60), 300))
 
@@ -331,10 +332,9 @@ def watch() -> int:
                 print(f"（錯誤：{status.get('error')}；loop 會自己重試）", flush=True)
             last = line
         if status.get("state") == "unauthorized":
-            print(f"Tower 不認這台的 key 了（被撤或過期）：{status.get('error')}。停下，不要重試；跟人說要一張新的報到 token。")
-            return 3
+            return unauthorized(status.get("error"))
         if status.get("stopped"):
-            print("Tower 喊停了，這個 session 可以結束。")
+            print(ENDED)
             return 0
         time.sleep(15)
     print(f"下一步：再執行 `{sys.executable} {T.ME} run`，一直重複到這裡說可以結束為止（中間不用問人）。")
@@ -348,10 +348,9 @@ def hold(minutes: float) -> int:
     while True:
         status = T.read_json(T.STATUS)
         if status.get("state") == "unauthorized":
-            print(f"Tower 不認這台的 key 了（被撤或過期）：{status.get('error')}。停下，不要重試；跟人說要一張新的報到 token。")
-            return 3
+            return unauthorized(status.get("error"))
         if status.get("stopped"):
-            print("Tower 喊停了，這個 session 可以結束。")
+            print(ENDED)
             return 0
         if time.monotonic() >= deadline:
             break

@@ -38,7 +38,7 @@ python3 ~/.roa-tower/tower.py enroll - --url {{TOWER_URL}}
 python3 ~/.claude/cloud-inbox/report.py send; python3 ~/.claude/cloud-inbox/report.py status | tail -3
 ```
 
-這台第一次送會從頭送（之前的對話紀錄都算進去），之後 hook 只送新增的。最後幾行有 `sent …` 就是送到了；有 `upload 失敗` 就把那一行（不含 key）跟人說。做完回一句「回報裝好了」，回到原本的工作，**不用執行 `tower.py run`**。
+第一次從頭送，之後 hook 只送新增的。`sent …` 表示該包送達。若看到 `HTTP 429`，當天額度已滿，`report.py retry` 會在背景約每小時接著送，最多 26 小時，不用留在這裡等。其他 `upload 失敗` 才把那一行（不含 key）跟人說。做完回一句「回報裝好了」，回到原本的工作，**不用執行 `tower.py run`**。
 
 ## 你有小弟（子 agent、另一台雲端 session）時
 
@@ -48,4 +48,4 @@ python3 ~/.claude/cloud-inbox/report.py send; python3 ~/.claude/cloud-inbox/repo
 
 - key 在這台的檔案裡，你讀得到；它只能寫對話紀錄（一天有上限），30 天到期，Mini 隨時可以單獨撤。
 - 每用一次 token，Mini 都會收到通報（哪一台、從哪裡來）；過期或用滿次數就作廢，再有人拿來用會告警。
-- 拿掉：刪掉 `~/.claude/settings.json` 裡指令含 `cloud-inbox/report.py` 的那兩個 hook。
+- 要停止回報，刪掉 `~/.claude/settings.json` 裡指令含 `cloud-inbox/report.py` 的那兩個 hook，再刪掉 `~/.claude/cloud-inbox/report.py`。已在等候的補送程序醒來就會退出。

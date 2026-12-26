@@ -4,6 +4,7 @@
 
   report.py hook      Stop／SessionEnd hook 用：在背景跑 send，自己馬上結束，不卡 session
   report.py send      送一次：掃描、加密、POST，成功才記下每個檔送到的 offset；失敗下次補送
+  report.py retry     send 遇到 429 時在背景啟動，每小時補送，送完、移除程式或到達 RETRY_HOURS 就結束
   report.py status    印出每個檔送到哪裡、最近的紀錄
   report.py install   把 hook 寫進 ~/.claude/settings.json（install.sh 會叫）
 
@@ -24,6 +25,7 @@ import gzip
 import hashlib
 import json
 import os
+import random
 import secrets
 import stat
 import shutil
@@ -53,6 +55,12 @@ CHUNK = 8 * 1024 * 1024  # 一次最多送多少明文；單行比這大就自�
 MAX_BATCH_FILES = 1024  # 合法相對路徑最多 500 字元，header 連同雜湊與 offset 小於 Mini 的 1 MiB 上限
 MAX_LINE = 24 * 1024 * 1024  # 比這大的單行收件匣收不下，停在那個檔
 TIMEOUT = 60
+RETRY_SECONDS = 3600  # 收件匣 429 回的 Retry-After
+RETRY_HOURS = 26  # 限量 UTC 換日就重算，26 小時一定跨過一次換日
+
+
+class QuotaExceeded(RuntimeError):
+    """今天的上傳額度用完（429）：offset 沒前進，之後從同一個位置接著送。"""
 
 
 def log(message: str) -> None:
@@ -193,10 +201,33 @@ def post(ciphertext: bytes) -> str:
             break
         if how == "file":
             log("報到的 key 被拒（401，被撤或過期；要重新報到：tower.py enroll），改試不帶 key")
-    raise RuntimeError(f"upload 失敗：{error}")
+    raise (QuotaExceeded if status == 429 else RuntimeError)(f"upload 失敗：{error}")
 
 
-def send() -> int:
+def background(command: str) -> None:
+    subprocess.Popen([sys.executable, str(Path(__file__).resolve()), command], start_new_session=True,
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def retry() -> int:
+    HOME.mkdir(parents=True, exist_ok=True)
+    with (HOME / "retry.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return 0
+        log(f"今天的額度用完，每小時再送一次，最多 {RETRY_HOURS} 小時")
+        end = time.time() + RETRY_HOURS * 3600
+        while (delay := RETRY_SECONDS + random.randrange(300)) <= end - time.time():
+            time.sleep(delay)  # 錯開，不要每台同時送
+            if time.time() > end:  # VM 休眠後才醒來
+                break
+            if not Path(__file__).is_file() or send(retrying=True) == 0:
+                return 0
+        return 1
+
+
+def send(*, retrying: bool = False) -> int:
     HOME.mkdir(parents=True, exist_ok=True)
     if not shutil.which("age") or not shutil.which("curl") or not URL:
         log("找不到 age、curl 或收件匣網址，先跑 install.sh")
@@ -227,6 +258,8 @@ def send() -> int:
                 except (RuntimeError, OSError, ValueError, KeyError, subprocess.TimeoutExpired) as e:
                     log(str(e))
                     save_state(state)
+                    if isinstance(e, QuotaExceeded) and not retrying:
+                        background("retry")
                     return 1
                 for rel, offset, data in group:
                     state["offsets"][rel] = offset + len(data)
@@ -247,8 +280,7 @@ def hook() -> int:
     except (ValueError, AttributeError):
         event = "?"
     log(f"hook {event}")
-    subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "send"], start_new_session=True,
-                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    background("send")
     return 0
 
 
@@ -279,7 +311,7 @@ def status() -> int:
 
 
 if __name__ == "__main__":
-    commands = {"hook": hook, "send": send, "status": status, "install": install}
+    commands = {"hook": hook, "send": send, "retry": retry, "status": status, "install": install}
     if len(sys.argv) != 2 or sys.argv[1] not in commands:
         sys.exit(__doc__)
     sys.exit(commands[sys.argv[1]]())

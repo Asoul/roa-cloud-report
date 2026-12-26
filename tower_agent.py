@@ -1,6 +1,6 @@
 """Roa Tower 要 agent 動腦的任務（code、review、research）：tower.py run 領一張、準備工作目錄、印說明；agent 做完 tower.py done
 交回；背景 tower.py beat 續租。也放 run 開背景 loop、收掉舊版 loop（ensure_loop、stale_loop），和 loop 的背景執行緒（Chores：自我更新的
-驗簽換檔 self_update、定期送對話紀錄）、子 session 的報到 token（child_token）。從 tower.py 拆出來（檔案行數上限），不單獨執行：和 tower.py 放同一個目錄（install.sh 一起裝），
+驗簽換檔 self_update、定期送對話紀錄）、子 session 的報到 token（child_token）、一次性雲端 Mac 沒單時先備好的 iOS 模擬器（SimPool）。從 tower.py 拆出來（檔案行數上限），不單獨執行：和 tower.py 放同一個目錄（install.sh 一起裝），
 由 tower.py 的 agent() 載入。T 是載入這支的 tower.py，HTTP、驗簽、下載快照、加密交件都用它的。"""
 from __future__ import annotations
 
@@ -22,6 +22,7 @@ from typing import Any
 
 T: Any = None  # 載入這支的 tower.py 模組（tower.py 的 agent() 設）
 AGENT_MAX_SECONDS = 4 * 3600  # agent 任務最多續租這麼久，session 斷了也會放掉，讓別人接
+WATCH_SECONDS = 8 * 60  # agent 的指令工具一次最多約 10 分鐘
 REPORT = Path(os.environ.get("CLOUD_INBOX_HOME") or Path.home() / ".claude/cloud-inbox") / "report.py"  # install.sh 裝的回報程式
 STOP_RUN = "有設 /loop 或排程重跑這個指令的，先取消它，再停下。不要再執行 run，也不用總結。"
 ENDED = f"Tower 喊停了（例如這台已排定關機），這個 session 可以結束。{STOP_RUN}"
@@ -358,8 +359,8 @@ def ask(quiet: bool = False) -> tuple[int | None, float]:
 
 
 def watch() -> int:
-    print(f"tower: 看進度最多 {T.WATCH_SECONDS // 60} 分鐘（指令工具的 timeout 請設 10 分鐘；被提早切斷也沒關係，背景照做）", flush=True)
-    deadline, last, ask_at = time.monotonic() + T.WATCH_SECONDS, None, 0.0
+    print(f"tower: 看進度最多 {WATCH_SECONDS // 60} 分鐘（指令工具的 timeout 請設 10 分鐘；被提早切斷也沒關係，背景照做）", flush=True)
+    deadline, last, ask_at = time.monotonic() + WATCH_SECONDS, None, 0.0
     while time.monotonic() < deadline:
         if time.monotonic() >= ask_at:
             code, wait = ask()
@@ -621,3 +622,110 @@ def ensure_loop(quiet: bool = False) -> bool:
         print(f"tower: 背景 loop 啟動失敗（結束碼 {proc.returncode}），看 {T.HOME / 'loop.out'}", file=sys.stderr)
         return False
     return True
+
+
+# ---------------------------------------------------------------- 先備好的 iOS 模擬器（一次性雲端 Mac 沒單可領時）
+
+SIM_PREFS = {  # roa-workspace bin/tower_setup.py 核對的語言、地區和輔助使用（XCUITest 要）；值是 plutil -json 的寫法
+    ".GlobalPreferences.plist": {"AppleLanguages": '["en-TW","zh-Hant-TW"]', "AppleLocale": '"en_TW"'},
+    "com.apple.Accessibility.plist": dict.fromkeys(("AccessibilityEnabled", "ApplicationAccessibilityEnabled", "AutomationEnabled"), "true")}
+SETTLE_SECONDS = 120
+
+
+def developer_dir(env: dict) -> str:
+    """這組環境用的 Xcode（env 沒指定就是系統選的），解開符號連結才比得出是不是同一套。"""
+    path = env.get("DEVELOPER_DIR") or subprocess.check_output(["/usr/bin/xcode-select", "-p"], env={}, text=True, timeout=30).strip()
+    return os.path.realpath(path)
+
+
+class SimPool:
+    """一次性雲端 Mac 沒單可領時，在背景備好模擬器：base 開過一次機、寫好偏好再關機，ready 是從 base 複製、已開好的那台。
+    模擬器任務拿走 ready（或當場複製 base），用完照樣刪掉，base 不給任務用。備不成就刪掉，任務照舊建全新的。"""
+
+    def __init__(self) -> None:
+        self.worker: threading.Thread | None = None
+        self.wanted = threading.Event()
+        self.key: tuple | None = None
+        self.base = self.ready = ""
+        self.broken = False
+
+    def prepare(self) -> threading.Thread | None:
+        """領不到任務時叫。已備好、正在備、備壞過或不是有任務帳號的一次性 Mac 就不做。"""
+        if self.ready or self.broken or T.PLATFORM != "macos" or (self.worker and self.worker.is_alive()):
+            return None
+        self.wanted.clear()
+        self.worker = threading.Thread(target=self._prepare, daemon=True)
+        self.worker.start()
+        return self.worker
+
+    def _prepare(self) -> None:
+        try:
+            if not T.security.disposable_mac() or not T.security.native_user():
+                self.broken = True
+                return
+            if not self.base:
+                devices = json.loads(T.simctl("list", "devices", "-j"))["devices"]
+                if self.wanted.is_set():  # 列清單時已經有任務開始建機
+                    return
+                for d in (d for group in devices.values() for d in group if d.get("name") in ("tower-base", "tower-ready")):
+                    T.remove(d["udid"], {})
+                device, runtime = T.pick_simulator(None, {})
+                self.key = (device, runtime, developer_dir({}))
+                self.base = T.boot(create("tower-base", device, runtime, {}), {})
+                settle(self.wanted)
+                T.simctl("shutdown", self.base)
+            if not self.wanted.is_set():
+                self.ready = T.boot(T.simctl("clone", self.base, "tower-ready").strip(), {})
+                T.log("模擬器先備好了")
+        except (OSError, subprocess.SubprocessError, ValueError, KeyError) as e:
+            self._drop(e)
+
+    def _drop(self, error: Exception) -> None:
+        T.log(f"模擬器預備失敗，任務照舊當場建：{error}")
+        self.broken = True
+        for udid in filter(None, (self.ready, self.base)):
+            T.remove(udid, {})
+        self.base = self.ready = ""
+
+    def take(self, name: str, device: str, runtime: str, env: dict) -> tuple[str, str]:
+        """只有領單的 loop 會叫 prepare 和 take。背景還在備就直接新建，不等它開機。"""
+        if self.worker and self.worker.is_alive():
+            self.wanted.set()
+        elif self.base:
+            try:
+                if self.key == (device, runtime, developer_dir(env)):
+                    if not self.ready:
+                        return T.boot(T.simctl("clone", self.base, "tower-task", env=env).strip(), env), "base"
+                    T.simctl("bootstatus", self.ready, "-b", timeout=60, env=env)
+                    udid, self.ready = self.ready, ""
+                    return udid, "ready"
+            except (OSError, subprocess.SubprocessError) as e:
+                self._drop(e)
+        return T.boot(create(name, device, runtime, env), env), "new"
+
+
+SIMS = SimPool()
+
+
+def create(name: str, device: str, runtime: str, env: dict) -> str:
+    """建一台還沒開機的模擬器，偏好先寫進它的設定檔：開機就生效，不必開好、寫完再重開（省 30 秒，2026-12-27 實測）。
+    寫不成照用，任務的 tower_setup.py 會補寫、重開。"""
+    udid = T.simctl("create", name, device, runtime, env=env).strip()
+    try:
+        user = T.security.native_user()
+        prefs = Path(user.pw_dir if user else Path.home(), "Library/Developer/CoreSimulator/Devices", udid, "data/Library/Preferences")
+        for file, values in SIM_PREFS.items():
+            steps = [["-create", "binary1"]] if file == "com.apple.Accessibility.plist" else []  # 新建的只有 .GlobalPreferences
+            for args in [*steps, *(["-replace", key, "-json", value] for key, value in values.items())]:
+                cmd, outer = T.security.native_command(user, ["/usr/bin/plutil", *args, str(prefs / file)], {})
+                subprocess.run(cmd, capture_output=True, text=True, timeout=30, env=outer, check=True)
+    except (OSError, subprocess.SubprocessError) as e:
+        T.log(f"模擬器偏好沒先寫好，由任務補寫：{e}")
+    return udid
+
+
+def settle(hurry: threading.Event) -> None:
+    """等一分鐘負載降到核心數以下，最多 SETTLE_SECONDS 秒；hurry 設了就不等。"""
+    end = time.monotonic() + SETTLE_SECONDS
+    while not hurry.wait(5) and time.monotonic() < end and os.getloadavg()[0] > (os.cpu_count() or 1):
+        pass

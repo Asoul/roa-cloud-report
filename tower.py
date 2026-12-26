@@ -5,7 +5,7 @@
   tower.py enroll [-] [--url 網址]   用一次性報到 token 換這台自己的 key（存在 ~/.roa-tower/key，0600），之後照常 run
   tower.py child-token [--ttl 秒]        替自己開的子 session 申請一張報到 token（權限不超過自己），印在最後一行
   tower.py run      給 agent 用：背景沒在跑就把 loop（test、build）開起來；有要 agent 做的任務（code、review、research）
-                    就領一張、準備好工作目錄並印出說明後結束，沒有就看進度最多 WATCH_SECONDS 秒；最後一行說下一步
+                    就領一張、準備好工作目錄並印出說明後結束，沒有就看進度最多 tower_agent.WATCH_SECONDS 秒；最後一行說下一步
   tower.py run --loop [--minutes 9]  同上，背景 loop 死了就重開，最多等 --minutes 分鐘，只印摘要和下一步
   tower.py task-exec <指令> [參數]  在手上 code、review 任務的隔離環境執行快照程式
   tower.py done     agent 做完手上那張：照類型收改動、回答或報告，加密交回（--gave-up "原因"：做不了，交回給 Mini 另派）
@@ -84,7 +84,6 @@ RECIPIENT = re.compile(r"\Aage1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{58}\Z")  # X25
 OPENSSL = next((p for p in (os.environ.get("TOWER_OPENSSL"), "/opt/homebrew/opt/openssl@3/bin/openssl", "/usr/local/opt/openssl@3/bin/openssl")
                 if p and Path(p).exists()), None) or shutil.which("openssl") or "openssl"  # Mac 的 /usr/bin/openssl 是 LibreSSL
 RENEW_BEFORE = 2 * 86400  # 報到的 key 剩這麼多秒就續
-WATCH_SECONDS = 8 * 60  # agent 的指令工具一次最多約 10 分鐘
 HEARTBEAT_SECONDS = 60
 LOG_CAP = 4 * 1024 * 1024  # 成果只帶 log 最後這麼多
 SECRET_NAME = re.compile(r"TOKEN|SECRET|KEY|PASS|AUTH|CREDENTIAL|COOKIE", re.I)
@@ -467,6 +466,8 @@ def run_ci_test(task_id: str, lease: str, body: dict, attempt: int, lease_second
                   "seconds": round(time.monotonic() - began, 1), "toolchain": toolchain(repo_dir, xenv, tools), "host": host_id(),
                   "attempt": attempt, "log_bytes": log_bytes, "log_sha256": hashlib.sha256(tail).hexdigest(),
                   "truncated": log_bytes > LOG_CAP, "finished_at": now().isoformat(timespec="seconds"), "platform": PLATFORM, **extra}
+        if sim:
+            header["sim"] = {"from": sim.source, "seconds": sim.seconds}
         if PLATFORM == "macos":
             header["xcresult"] = xcresults(repo_dir, began, **({"extra_env": xenv} if xenv else {}))
     check_lease()
@@ -506,31 +507,46 @@ def xcode_env(version) -> dict:
     return {}
 
 
+def pick_simulator(runtime, env: dict) -> tuple[str, str]:
+    """（機型, runtime）：最新的 iOS，或 runtime 指定的版本開頭。"""
+    listed = json.loads(simctl("list", "runtimes", "available", "-j", env=env))["runtimes"]
+    ios = [r for r in listed if r.get("platform", r.get("name", "")).startswith("iOS") and r.get("isAvailable", True)
+           and (not runtime or str(r.get("version", "")).startswith(str(runtime)))]
+    if not ios:
+        raise OSError(f"這台沒有 iOS runtime{f' {runtime}' if runtime else ''}（xcodebuild -downloadPlatform iOS）")
+    chosen = max(ios, key=lambda r: [int(x) for x in re.findall(r"\d+", str(r.get("version", "0")))])
+    types = [t["identifier"] for t in chosen.get("supportedDeviceTypes", []) if "iPhone" in t.get("name", "")]
+    return SIM_DEVICE if not types or SIM_DEVICE in types else types[-1], chosen["identifier"]
+
+
+def boot(udid: str, env: dict) -> str:  # 開機等到能用，回傳 udid；開不起來就刪掉
+    try:
+        simctl("boot", udid, env=env)
+        simctl("bootstatus", udid, "-b", timeout=600, env=env)
+    except BaseException:
+        remove(udid, env)
+        raise
+    return udid
+
+
+def remove(udid: str, env: dict) -> None:
+    with_suppress(lambda: simctl("shutdown", udid, env=env))
+    with_suppress(lambda: simctl("delete", udid, env=env))
+
+
 class Simulator:
-    """一次性的 iPhone 模擬器：最新的 iOS runtime（或 body.runtime 指定的版本開頭），跑完刪掉。"""
+    """一次性的 iPhone 模擬器，跑完刪掉。一次性雲端 Mac 上的 SimPool 也會先寫好偏好。"""
 
     def __init__(self, task_id: str, runtime=None, extra_env: dict | None = None):
-        self.env = extra_env or {}
-        listed = json.loads(simctl("list", "runtimes", "available", "-j", env=self.env))["runtimes"]
-        ios = [r for r in listed if r.get("platform", r.get("name", "")).startswith("iOS") and r.get("isAvailable", True)
-               and (not runtime or str(r.get("version", "")).startswith(str(runtime)))]
-        if not ios:
-            raise OSError(f"這台沒有 iOS runtime{f' {runtime}' if runtime else ''}（xcodebuild -downloadPlatform iOS）")
-        chosen = max(ios, key=lambda r: [int(x) for x in re.findall(r"\d+", str(r.get("version", "0")))])
-        types = [t["identifier"] for t in chosen.get("supportedDeviceTypes", []) if "iPhone" in t.get("name", "")]
-        device = SIM_DEVICE if not types or SIM_DEVICE in types else types[-1]
-        self.udid = simctl("create", f"tower-{task_id}"[:60], device, chosen["identifier"], env=self.env).strip()
-        log(f"模擬器 {self.udid}（{device}，{chosen.get('name')}）")
-        try:
-            simctl("boot", self.udid, env=self.env)
-            simctl("bootstatus", self.udid, "-b", timeout=600, env=self.env)
-        except BaseException:
-            self.delete()
-            raise
+        self.env, began, name = extra_env or {}, time.monotonic(), f"tower-{task_id}"[:60]
+        device, chosen = pick_simulator(runtime, self.env)
+        pooled = agent().SIMS.take if (ME.parent / "tower_agent.py").exists() and security.disposable_mac() else None
+        self.udid, self.source = pooled(name, device, chosen, self.env) if pooled else (boot(simctl("create", name, device, chosen, env=self.env).strip(), self.env), "new")
+        self.seconds = round(time.monotonic() - began, 1)
+        log(f"模擬器 {self.udid}（{device}，{chosen}，{self.source}，{self.seconds} 秒）")
 
     def delete(self) -> None:
-        with_suppress(lambda: simctl("shutdown", self.udid, env=self.env))
-        with_suppress(lambda: simctl("delete", self.udid, env=self.env))
+        remove(self.udid, self.env)
 
 
 def simctl(*args: str, timeout: int = 300, env: dict | None = None) -> str:
@@ -673,10 +689,12 @@ def claim(kinds: tuple) -> tuple[dict, dict | None]:
     return reply, task
 
 
-def once() -> dict:
+def once(single: bool = False) -> dict:
     """領一張做完。回傳 {"stop", "wait", "did"}。"""
     reply, task = claim(LOOP_KINDS)
     if not task:
+        if not single and not reply.get("stop") and not reply.get("reason") and reply.get("wait", 60) and (ME.parent / "tower_agent.py").exists():
+            agent().SIMS.prepare()  # 一次性雲端 Mac 趁沒單先備好模擬器
         return {"stop": bool(reply.get("stop")), "wait": reply.get("wait", 60), "did": None}
     task_id, lease, account = task["id"], task["lease"], str(reply.get("account") or "")
     write_status(state="working", task=task_id, task_started=now().isoformat(timespec="seconds"))
@@ -748,7 +766,7 @@ def loop(single: bool = False) -> int:
             lock.close()
             os.execv(sys.executable, [sys.executable, str(ME), "loop"])
         try:
-            got = once()
+            got = once(single)
             failures = 0
         except Unauthorized as e:
             log(f"停下：{e}")

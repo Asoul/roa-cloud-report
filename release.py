@@ -318,7 +318,7 @@ def publish(tower, args: list[str]) -> int:
     tower.log(f"發版送出 {project} {version}（{len(entries)} 個檔，{len(sealed)} bytes）：{blob}")
     print(f"tower: 已加密送出 {project} {version}（{len(entries)} 個檔，{len(sealed)} bytes），編號 {blob}。")
     print(f"下一步：Mini 約 10～30 分鐘內審核、存 GitHub、部署；執行 `{sys.executable} {Path(tower.__file__).resolve()} replies --wait 8`"
-          " 看結果。尚無回覆或只收到「審核中」就再查。收到「停送」等 Mini 通知恢復，其他退件照原因修正。已上線、已上測試網址或 Mini 發不出去都不用重送。")
+          " 看結果。尚無回覆或只收到「審核中」就再查。收到「已連退 3 次、停送」就等 Mini 通知「恢復送審」，其他退件照原因修正。已上線、已上測試網址或 Mini 發不出去都不用重送。")
     return 0
 
 

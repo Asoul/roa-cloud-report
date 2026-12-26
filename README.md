@@ -41,7 +41,7 @@
   sh ~/roa-install.sh <Tower 網址>
   ```
 
-  installer、`tower.py`、`tower_agent.py`、`tower_security.py`、`release.py`、`report.py` 都由 Tower 發（內容和這裡相同，部署 Tower 時打包進去），不從這個 repo 下載，所以這個 repo 被改也不會影響已設好的環境；這裡只放說明和原始碼。installer 依系統用 apt（Linux 裝 `age`、`openssl`、`bubblewrap`）或 Homebrew（Mac 裝 `age`、`openssl@3`）補裝，下載 `tower.py`、`tower_agent.py`、`tower_security.py`、`release.py` 到 `~/.roa-tower/`（SHA-256 對得上 `PINS` 才裝）；有 Claude Code 的話再把 `report.py`、`tower_security.py` 放到 `~/.claude/cloud-inbox/`、把 Stop／SessionEnd hook 寫進 `~/.claude/settings.json`（把這台的對話紀錄加密送回統計用量；網址後面加 `--no-report` 就不裝，領工作不受影響，細節見 `START.md`「install.sh 會裝的 hook」）。任何一步失敗都只印訊息、照樣結束碼 0，不會讓 session 開不起來。
+  installer、`tower.py`、`tower_agent.py`、`tower_security.py`、`release.py`、`report.py` 在部署 Tower 時從 `roa-cloud-inbox/public/` 打包。安裝請使用 Tower 發的同版檔案，這個 repo 提供公開原始碼與說明。installer 依系統用 apt（Linux 裝 `age`、`openssl`、`bubblewrap`）或 Homebrew（Mac 裝 `age`、`openssl@3`）補裝，下載 `tower.py`、`tower_agent.py`、`tower_security.py`、`release.py` 到 `~/.roa-tower/`（SHA-256 對得上 `PINS` 才裝）；有 Claude Code 的話再把 `report.py`、`tower_security.py` 放到 `~/.claude/cloud-inbox/`、把 Stop／SessionEnd hook 寫進 `~/.claude/settings.json`（把這台的對話紀錄加密送回統計用量；網址後面加 `--no-report` 就不裝，領工作不受影響，細節見 `START.md`「install.sh 會裝的 hook」）。任何一步失敗都只印訊息、照樣結束碼 0，不會讓 session 開不起來。
 
 沒有 network secret 的服務可將 key 放在 `TOWER_KEY`、網址放在 `TOWER_URL`，並將 `TOWER_KEY_ORIGIN` 固定為發 key 的 HTTPS 站。從 Tower 下載同版的 `tower.py` 和 `tower_security.py` 到同一個目錄後，執行 `python3 tower.py loop`。執行 `run`、`done` 還要下載同版的 `tower_agent.py`。執行 `publish`、`send-media`、`replies` 還要下載同版的 `release.py`。用固定 key 的服務要發版或送影片時，先移除環境變數裡的固定 key，改用 [START.md 第 4 節](START.md#4-發版有人說發版時) 說的專案報到 key。
 

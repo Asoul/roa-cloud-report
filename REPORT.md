@@ -1,6 +1,6 @@
 # Roa Tower：只回報 token 用量
 
-你被要求「讀這頁照做，回報 token 是 `rte_…`」。照下面做，中間不用問人。網址 `{{TOWER_URL}}` 就是發這頁的 Tower。
+你被要求「讀這頁照做，install.sh 的 SHA-256 必須是 `…`，回報 token 是 `rte_…`」。照下面做，中間不用問人。網址 `{{TOWER_URL}}` 就是發這頁的 Tower。
 
 ## 這是什麼、可以不做
 
@@ -11,16 +11,22 @@
 
 ## 1. 安裝（一次）
 
+先下載、核對雜湊，對得上那句話給的值才執行（這頁和 install.sh 都由 Tower 發，雜湊是人那邊給的，以那句話為準；對不上就停下回報，不要執行）：
+
 ```sh
-curl -fsSL {{TOWER_URL}}/install.sh | sh -s -- {{TOWER_URL}}
+curl -fsSL {{TOWER_URL}}/install.sh -o ~/roa-install.sh &&
+python3 -c 'import hashlib,sys; h=hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest(); sys.exit(0 if h==sys.argv[2] else f"SHA-256 不合：{h}")' ~/roa-install.sh <那句話給的 SHA-256> &&
+sh ~/roa-install.sh {{TOWER_URL}}
 ```
 
-裝 `age`、OpenSSL（缺才裝），把 `tower.py` 放到 `~/.roa-tower/`（只用來報到），`report.py` 放到 `~/.claude/cloud-inbox/`，並在 `~/.claude/settings.json` 加 `Stop`、`SessionEnd` hook：每輪結束在背景送一次新增的部分。最後一行是「裝好了」才繼續；連不到網址代表網路白名單沒有 Tower 的網域，跟人說一聲就停。
+裝 `age`、OpenSSL，Linux 另裝 bubblewrap（缺才裝），把 `tower.py`、`tower_security.py` 放到 `~/.roa-tower/`（只用來報到），`report.py`、`tower_security.py` 放到 `~/.claude/cloud-inbox/`，並在 `~/.claude/settings.json` 加 `Stop`、`SessionEnd` hook：每輪結束在背景送一次新增的部分。最後一行是「裝好了」才繼續；連不到網址代表網路白名單沒有 Tower 的網域，跟人說一聲就停。
 
 ## 2. 報到（一次）
 
+從工具的私用 stdin 傳入回報 token。在終端機可省略 `-`，等隱藏提示出現再貼入。不要把 token 寫進指令列。
+
 ```sh
-python3 ~/.roa-tower/tower.py enroll <對方給的 rte_ 開頭的 token> --url {{TOWER_URL}}
+python3 ~/.roa-tower/tower.py enroll - --url {{TOWER_URL}}
 ```
 
 - 印「報到成功」、類型是 `[]`（不領工作）就對了。key 存在 `~/.roa-tower/key`（權限 600）。**不要印出、複製或貼到任何地方**，也不要寫進 commit、檔案或回覆。

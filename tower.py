@@ -2,13 +2,12 @@
 """Roa Tower 的服務端程式：一直「領任務 → 驗 Mini 的簽章 → 做 → 交成果 → 再領」，沒任務就照 Tower 說的秒數等一下再問。
 只用 Python 標準庫、curl、openssl（3.x，驗 Ed25519）、age（加密成果）。任何能跑 Python、發 HTTPS 的服務都能用，不綁 Claude。
 
-  tower.py enroll <token> [--url 網址]   用一次性報到 token 換這台自己的 key（存在 ~/.roa-tower/key，0600），之後照常 run
+  tower.py enroll [-] [--url 網址]   用一次性報到 token 換這台自己的 key（存在 ~/.roa-tower/key，0600），之後照常 run
   tower.py child-token [--ttl 秒]        替自己開的子 session 申請一張報到 token（權限不超過自己），印在最後一行
   tower.py run      給 agent 用：背景沒在跑就把 loop（test、build）開起來；有要 agent 做的任務（code、review、research）
                     就領一張、準備好工作目錄並印出說明後結束，沒有就看進度最多 WATCH_SECONDS 秒；最後一行說下一步
-  tower.py run --loop [--minutes 9]
-                    給雲端 agent 長時間掛著：同上，但中間不印進度（agent 不用每張都讀一次），背景 loop 死了就重開，
-                    最多阻塞 --minutes 分鐘（指令工具一次最多 10 分鐘），沒有 agent 任務時結束只印一行摘要和下一步
+  tower.py run --loop [--minutes 9]  同上，背景 loop 死了就重開，最多等 --minutes 分鐘，只印摘要和下一步
+  tower.py task-exec <指令> [參數]  在手上 code、review 任務的隔離環境執行快照程式
   tower.py done     agent 做完手上那張：照類型收改動、回答或報告，加密交回（--gave-up "原因"：做不了，交回給 Mini 另派）
   tower.py loop     前景一直做，Tower 喊停才結束（給腳本、常駐程序用）
   tower.py once     只領一張、做完就結束（沒任務也結束）
@@ -18,14 +17,12 @@
                     發版給 Mini（審過才存 GitHub、部署 Cloudflare）、看 Mini 的回覆；在 release.py（說明見那支檔頭）
 
 網址：環境變數 TOWER_URL，或 ~/.roa-tower/url（install.sh、enroll 寫的）。key 依序找：環境變數 TOWER_KEY（例如 Grok 的
-Runtime Secret）、~/.roa-tower/key（enroll 換來的，0600）；都沒有就靠雲端環境的 network secret 在 proxy 補 X-Inbox-Key（VM 裡看不到）。
+Runtime Secret，TOWER_KEY_ORIGIN 須固定為發 key 的 HTTPS 站）、~/.roa-tower/key（enroll 換來的，0600）；都沒有就靠雲端環境的 network secret 在 proxy 補 X-Inbox-Key（VM 裡看不到）。
 key 只經 curl 的 stdin 設定檔送，不進 argv、log，也不傳給任務。報到的 key 剩不到兩天會自己續（POST /v1/keys/renew）；
 被撤或過期（401）就停下，說要重新報到。狀態與 log 在 TOWER_HOME（預設 ~/.roa-tower）。
 
-自我更新與回報（只限 install.sh 裝在 ~/.roa-tower 的這份；TOWER_NO_UPDATE=1 只關自動更新，不關回報；程式在 tower_agent.py 的 Chores）：
-loop 開始時和之後每 TOWER_CHORE_SECONDS 秒（預設 600），讀 Tower 的 /update.json（Mini 部署時用簽任務的同一把 Ed25519 簽的各檔 SHA-256），
-驗簽、對象、簽發時間不倒退，再下載比雜湊，全對才換 tower.py、tower_agent.py、report.py（這台有裝的才換），tower.py 換了就在兩張任務之間重開；
-接著叫 report.py send 送對話紀錄的增量，不必等 Claude Code 的 Stop hook（長時間跑 run 的那輪不會結束）。run 看到背景 loop 是舊版、手上沒任務時重開它。
+安裝版 loop 啟動時與每 TOWER_CHORE_SECONDS 秒（預設 600），tower_agent.Chores 驗 /update.json 的 Mini 簽章、站點、時間及檔案雜湊，
+全對才依 tower_security.UPDATE_FILES 換檔，兩張任務間重開。每輪都呼叫已裝的 report.py send，不等 Stop hook。TOWER_NO_UPDATE=1 只關更新。
 
 macOS：這台是 Mac 就只領 macos 平台的任務（Worker 也照 key 篩）。body 的 sim 為 true 時開一台一次性的 iPhone 模擬器
 （SIM_UDID，跑完刪掉），body 的 xcodebuild 有 scheme 時自己組 `xcodebuild test`；跑完把 .xcresult 的摘要（xcresulttool）放進成果。
@@ -39,8 +36,8 @@ from __future__ import annotations
 import base64
 import fcntl
 import gzip
+import getpass
 import hashlib
-import io
 import json
 import os
 import re
@@ -48,7 +45,6 @@ import secrets
 import shlex
 import shutil
 import signal
-import stat
 import subprocess
 import sys
 import tarfile
@@ -57,6 +53,10 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import tower_security as security  # noqa: E402
+from tower_security import ArtifactLimit, curl_quote, question_text, safe_glob  # noqa: E402
 
 MINI_SIGNING_KEY = """-----BEGIN PUBLIC KEY-----
 MCowBQYDK2VwAyEAZGLxIgvKKd5WFQdsYT/W4hmH47+fMVSHWKNUwsPIMBE=
@@ -78,6 +78,9 @@ URL = (os.environ.get("TOWER_URL") or next((p.read_text() for p in (HOME / "url"
 KEY_ENV = ("TOWER_KEY", "CLOUD_INBOX_KEY")
 STATUS, LOG, SEEN = HOME / "status.json", HOME / "tower.log", HOME / "seen.json"
 KEY_FILE, ENROLLED = HOME / "key", HOME / "enroll.json"
+SNAPSHOT_KEY = HOME / "snapshot.key"  # 這台自己的 age 私鑰：Mini 把快照加密給它的公鑰（領任務時帶上），只在這台
+SEALED: dict[str, dict] = {}  # 任務編號 → 明文快照 SHA-256 → 密文 SHA-256（領到時 Tower 給的）
+RECIPIENT = re.compile(r"\Aage1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{58}\Z")  # X25519（不混後量子，age 不准混加密）
 OPENSSL = next((p for p in (os.environ.get("TOWER_OPENSSL"), "/opt/homebrew/opt/openssl@3/bin/openssl", "/usr/local/opt/openssl@3/bin/openssl")
                 if p and Path(p).exists()), None) or shutil.which("openssl") or "openssl"  # Mac 的 /usr/bin/openssl 是 LibreSSL
 RENEW_BEFORE = 2 * 86400  # 報到的 key 剩這麼多秒就續
@@ -89,6 +92,8 @@ NAME = re.compile(r"\A[a-z0-9][a-z0-9._-]{0,99}\Z")
 TASK_ID = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,99}\Z")
 LEASE_RE = re.compile(r"\A[A-Za-z0-9._-]{1,200}\Z")
 SHA = re.compile(r"\A[0-9a-f]{64}\Z")
+UPDATE_LEVEL = 2  # claim 帶的 client.update：2 = 更新清單裡沒見過的檔名，Mini 簽章與雜湊都對就裝（Worker 的 GET /v1/clients 給部署前檢查）
+UPDATE_NOW = threading.Event()  # Tower 回 update_required（沒帶快照公鑰）時設，Chores 立刻看一次更新清單
 
 
 class Rejected(Exception):
@@ -113,12 +118,17 @@ def log(message: str) -> None:
         fh.write(f"{now().isoformat(timespec='seconds')} {message}\n")
 
 
+def read_json(path: Path) -> dict:
+    """狀態類的 JSON 檔（status、seen、enroll）：讀不到或壞了當空的。"""
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
 def write_status(**fields) -> None:
     HOME.mkdir(parents=True, exist_ok=True)
-    try:
-        status = json.loads(STATUS.read_text())
-    except (OSError, ValueError):
-        status = {}
+    status = read_json(STATUS)
     status.update(fields, updated=now().isoformat(timespec="seconds"))
     tmp = STATUS.with_suffix(f".{os.getpid()}.tmp")
     tmp.write_text(json.dumps(status, ensure_ascii=False, indent=1))
@@ -132,17 +142,11 @@ def canonical(value) -> bytes:
 # ---------------------------------------------------------------- HTTP（curl，key 只走 stdin）
 
 
-def curl_quote(value: str) -> str:
-    if any(c in value for c in "\r\n\x00"):
-        raise ValueError("curl 設定值含控制字元")
-    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
-
-
 def call(method: str, path: str, body: bytes | None = None, lease: str | None = None, out: Path | None = None,
          timeout: int = 120) -> tuple[int, bytes]:
-    config = [f"url = {curl_quote(URL + path)}", f"request = {curl_quote(method)}"]
-    key = own_key()
-    if key and path != "/v1/enroll":
+    config = [f"url = {curl_quote(security.https_origin(URL) + path)}", f"request = {curl_quote(method)}"]
+    key = own_key() if path != "/v1/enroll" else ""
+    if key:
         config.append(f"header = {curl_quote('X-Inbox-Key: ' + key)}")
     if lease:
         config.append(f"header = {curl_quote('X-Tower-Lease: ' + lease)}")
@@ -154,7 +158,7 @@ def call(method: str, path: str, body: bytes | None = None, lease: str | None = 
             config += [f"data-binary = {curl_quote('@' + fh.name)}", 'header = "Content-Type: application/octet-stream"']
         if out:
             config.append(f"output = {curl_quote(str(out))}")
-        done = subprocess.run(["curl", "-sS", "--max-time", str(timeout), "-w", "\n%{http_code}", "-K", "-"],
+        done = subprocess.run(["curl", "-q", "--proto", "=https", "-sS", "--max-time", str(timeout), "-w", "\n%{http_code}", "-K", "-"],
                               input=("\n".join(config) + "\n").encode(), capture_output=True, timeout=timeout + 15)
     text, _, code = done.stdout.rpartition(b"\n")
     if done.returncode:
@@ -166,9 +170,14 @@ def call(method: str, path: str, body: bytes | None = None, lease: str | None = 
 
 def own_key() -> str:
     key = next((os.environ[name] for name in KEY_ENV if os.environ.get(name)), "")
-    if not key and KEY_FILE.exists():
-        key = KEY_FILE.read_text().strip()
-    return key
+    try:
+        if key:
+            return security.static_key(key, URL)
+        if KEY_FILE.exists():
+            return security.file_key(KEY_FILE, URL)
+    except (OSError, ValueError) as e:
+        raise Unauthorized("本機 key 的權限或 Tower 網址綁定不符；請檢查 TOWER_KEY_ORIGIN 或重新報到") from e
+    return ""
 
 
 def call_json(method: str, path: str, payload: dict | None = None, lease: str | None = None) -> tuple[int, dict]:
@@ -222,7 +231,7 @@ def verify(task_id: str, envelope: str, account: str, kinds: tuple = KINDS) -> t
         (issued < now() + timedelta(minutes=10), "簽發時間在未來"),
         (hashlib.sha256(canonical(body)).hexdigest() == head.get("body_sha256"), "內容雜湊不合"),
         (isinstance(head.get("nonce"), str) and len(head["nonce"]) >= 16, "nonce 不對"),
-        (head.get("nonce") not in seen(), "nonce 用過了（重播）"),
+        (head.get("nonce") not in read_json(SEEN), "nonce 用過了（重播）"),
     ]
     for ok, why in checks:
         if not ok:
@@ -230,19 +239,12 @@ def verify(task_id: str, envelope: str, account: str, kinds: tuple = KINDS) -> t
     return head, body
 
 
-def seen() -> dict:
-    try:
-        return json.loads(SEEN.read_text())
-    except (OSError, ValueError):
-        return {}
-
-
 def remember(nonce: str) -> None:
     """做完（交了成果或拒收）才記：做到一半 VM 重開、重領同一張還能做。"""
     with SEEN.with_suffix(".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         stamp = time.time()
-        keep = {key: value for key, value in seen().items() if value > stamp - 60 * 86400}
+        keep = {key: value for key, value in read_json(SEEN).items() if value > stamp - 60 * 86400}
         keep[nonce] = stamp
         with tempfile.NamedTemporaryFile(mode="w", dir=SEEN.parent, delete=False) as out:
             temporary = Path(out.name)
@@ -274,24 +276,21 @@ def safe_extract(archive: Path, dest: Path) -> None:
         raise Rejected(f"快照不安全或損毀：{e}") from e
 
 
-def toolchain(extra_env: dict | None = None) -> dict:
+def toolchain(repo_dir: Path, extra_env: dict, tools: Path | None = None) -> dict:
     out = {"os": " ".join(os.uname()[i] for i in (0, 2, 4)), "platform": PLATFORM}
+    versions = {"node": ["node", "--version"], "python": ["python3", "--version"],
+                "go": ["go", "version"], "bun": ["bun", "--version"]}
     if PLATFORM == "macos":
-        run_env = {**os.environ, **extra_env} if extra_env else None
-        for name, args in (("macos", ["sw_vers", "-productVersion"]), ("xcode", ["xcodebuild", "-version"])):
-            try:
-                done = subprocess.run(args, capture_output=True, text=True, timeout=60, env=run_env)
-                out[name] = " ".join(done.stdout.split())[:200]
-            except (OSError, subprocess.SubprocessError):
-                pass
-    for name, args in (("node", ["--version"]), ("python", ["--version"]), ("go", ["version"]), ("bun", ["--version"])):
-        exe = shutil.which("python3" if name == "python" else name)
-        if exe:
-            try:
-                done = subprocess.run([exe, *args], capture_output=True, text=True, timeout=30)
-                out[name] = (done.stdout.strip() or done.stderr.strip()).splitlines()[0][:200]
-            except (OSError, subprocess.SubprocessError, IndexError):
-                pass
+        versions.update(macos=["sw_vers", "-productVersion"], xcode=["xcodebuild", "-version"])
+    for name, args in versions.items():
+        try:
+            cmd, outer = security.job_command(HOME, repo_dir, args, extra_env, tools)
+            done = subprocess.run(cmd, cwd=repo_dir, capture_output=True, text=True, timeout=60, env=outer)
+            text = (done.stdout.strip() or done.stderr.strip()).splitlines()
+            if done.returncode == 0 and text:
+                out[name] = " ".join(text)[:200]
+        except (OSError, subprocess.SubprocessError):
+            pass
     return out
 
 
@@ -326,20 +325,32 @@ def fetch_tree(task_id: str, lease: str, body: dict, work: Path) -> Path:
     files = body.get("files")
     if not isinstance(files, list) or not files or not isinstance(body.get("repo"), str) or not NAME.match(body["repo"].lower()):
         raise Rejected("快照或 repo 不對")
-    repo_dir = work / "src" / body["repo"]
+    repo_dir, sealed = work / "src" / body["repo"], SEALED.pop(task_id, {})
     for item in files:
         sha, where = item.get("sha256"), item.get("dir")
         if not (isinstance(sha, str) and SHA.match(sha)) or not (where == "." or re.fullmatch(r"\.\./[A-Za-z0-9][A-Za-z0-9._-]{0,99}", str(where))):
             raise Rejected(f"快照描述不對：{item}")
         archive = work / f"{sha}.tar.gz"
-        code, text = call("GET", f"/v1/tasks/{task_id}/files/{sha}", lease=lease, out=archive, timeout=600)
+        cipher = sealed.get(sha)  # 封存的：下載密文、用這台的私鑰解開，再比對 Mini 簽的明文雜湊
+        got = work / f"{sha}.age" if cipher else archive
+        code, text = call("GET", f"/v1/tasks/{task_id}/files/{cipher or sha}", lease=lease, out=got, timeout=600)
         if code == 409:
             raise LeaseLost("下載快照時租約沒了")
-        if code != 200 or hashlib.sha256(archive.read_bytes()).hexdigest() != sha:
+        if code != 200 or hashlib.sha256(got.read_bytes()).hexdigest() != (cipher or sha):
             raise OSError(f"下載快照 {sha[:12]} 失敗或內容不合（HTTP {code}）")
+        if cipher:
+            done = subprocess.run(["age", "-d", "-i", str(SNAPSHOT_KEY), "-o", str(archive), str(got)], capture_output=True, timeout=600)
+            got.unlink()
+            if done.returncode or hashlib.sha256(archive.read_bytes()).hexdigest() != sha:
+                raise OSError(f"快照 {sha[:12]} 解不開或解開後內容不合")
         safe_extract(archive, (repo_dir / where).resolve() if where != "." else repo_dir)
         archive.unlink()
     repo_dir.mkdir(parents=True, exist_ok=True)
+    if security.is_native_workspace(work) and (user := security.native_user()) is not None:
+        # Grant search only after all broker-side archive writes and extraction have finished.
+        subprocess.run(["/bin/chmod", "+a", f"user:{user.pw_name} allow search", str(work)], check=True)
+    probe, probe_env = security.job_command(HOME, repo_dir, ["/usr/bin/true"], {})
+    subprocess.run(probe, env=probe_env, cwd=repo_dir, check=True, capture_output=True, timeout=30)
     if body.get("git"):  # 只有這一版、沒有歷史的 git repo，給要 git ls-files、origin/main 的測試
         git_snapshot(repo_dir, f"snapshot {body.get('sha', '')}")
         git(repo_dir, "update-ref", "refs/remotes/origin/main", "HEAD")
@@ -347,8 +358,9 @@ def fetch_tree(task_id: str, lease: str, body: dict, work: Path) -> Path:
 
 
 def git(repo_dir: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess:
-    return subprocess.run(["git", "-c", "user.name=tower", "-c", "user.email=tower@invalid", "-c", "core.hooksPath=/dev/null", *args],
-                          cwd=repo_dir, check=check, capture_output=True, timeout=300)
+    cmd, env = security.job_command(HOME, repo_dir, ["/usr/bin/git", "-c", "user.name=tower", "-c", "user.email=tower@invalid",
+                                                      "-c", "core.hooksPath=/dev/null", *args], {})
+    return subprocess.run(cmd, env=env, cwd=repo_dir, check=check, capture_output=True, timeout=300)
 
 
 def git_snapshot(repo_dir: Path, message: str) -> None:
@@ -370,19 +382,33 @@ def run_ci_test(task_id: str, lease: str, body: dict, attempt: int, lease_second
             or not isinstance(body.get("repo"), str) or not NAME.match(body["repo"])
             or (artifacts is not None and not (isinstance(artifacts, list) and artifacts and all(safe_glob(x) for x in artifacts)))):
         raise Rejected("test／build 內容不對")
-    work = HOME / "work" / task_id
-    shutil.rmtree(work, ignore_errors=True)
-    work.mkdir(parents=True)
+    job_user = security.native_user()
+    if body.get("sim") and not job_user:
+        raise OSError("原生模擬器工作需要設定獨立的 TOWER_JOB_USER")
+    if job_user:
+        work = security.native_workspace(job_user)
+    else:
+        work = HOME / "work" / task_id
+        shutil.rmtree(work, ignore_errors=True)
+        work.mkdir(parents=True)
     try:
         repo_dir = fetch_tree(task_id, lease, body, work)
-        env = {k: v for k, v in os.environ.items() if not SECRET_NAME.search(k)}
-        env.update({str(k): str(v) for k, v in env_extra.items() if not SECRET_NAME.search(str(k))})
+        env = {str(k): str(v) for k, v in env_extra.items() if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(k))
+               and not SECRET_NAME.search(str(k))}
         out_log = work / "test.log"
         began = time.monotonic()
         procs: list = []
 
         def kill() -> None:
             for proc in procs:
+                if job_user and proc.poll() is None:
+                    # sudo relays TERM to its command running under the separate UID.
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5)
+                        continue
+                    except subprocess.TimeoutExpired:
+                        pass
                 with_suppress(lambda: os.killpg(proc.pid, signal.SIGKILL))
 
         beat = Beat(task_id, lease, kill, min(HEARTBEAT_SECONDS, lease_seconds / 3))
@@ -394,19 +420,28 @@ def run_ci_test(task_id: str, lease: str, body: dict, attempt: int, lease_second
             if body.get("sim"):
                 sim = Simulator(task_id, body.get("runtime"), xenv)
                 env.update(SIM_UDID=sim.udid, SIM_HOST="tower", CHECK_HERE="1")
-            if beat.lost == "unauthorized":
-                raise Unauthorized("準備時 key 被撤或過期")
-            if beat.lost:
-                raise LeaseLost(f"準備時租約沒了（{beat.lost}）")
-            with out_log.open("wb") as fh:
-                procs.append(subprocess.Popen(["bash", "-c", command], cwd=repo_dir, env=env, stdin=subprocess.DEVNULL, stdout=fh,
-                                              stderr=subprocess.STDOUT, start_new_session=True))
-                try:
-                    code = procs[0].wait(timeout=timeout)
-                    status = "passed" if code == 0 else "failed"
-                except subprocess.TimeoutExpired:
-                    kill()
-                    code, status = procs[0].wait(), "timeout"
+            try:  # 沙盒斷網：body.tools 的釘版工具先在外面下載、驗雜湊、裝好（tower_security.prepare_tools）
+                tools = security.prepare_tools(HOME, body["tools"]) if "tools" in body else None
+            except ValueError as e:
+                raise Rejected(f"tools 不對：{e}") from e
+            except OSError as e:
+                tools, code, status = None, 70, "failed"
+                out_log.write_text(f"[tower] 工具沒裝好：{e}"[:400] + "\n", encoding="utf-8")
+            else:
+                if beat.lost == "unauthorized":
+                    raise Unauthorized("準備時 key 被撤或過期")
+                if beat.lost:
+                    raise LeaseLost(f"準備時租約沒了（{beat.lost}）")
+                cmd, outer_env = security.job_command(HOME, repo_dir, ["/bin/bash", "-c", command], env, tools)
+                with out_log.open("wb") as fh:
+                    procs.append(subprocess.Popen(cmd, cwd=repo_dir, env=outer_env, stdin=subprocess.DEVNULL, stdout=fh,
+                                                  stderr=subprocess.STDOUT, start_new_session=True))
+                    try:
+                        code = procs[0].wait(timeout=timeout)
+                        status = "passed" if code == 0 else "failed"
+                    except subprocess.TimeoutExpired:
+                        kill()
+                        code, status = procs[0].wait(), "timeout"
         finally:
             beat.done.set()
             if sim:
@@ -419,20 +454,18 @@ def run_ci_test(task_id: str, lease: str, body: dict, attempt: int, lease_second
             log_bytes = stream.seek(0, os.SEEK_END)
             stream.seek(max(0, log_bytes - LOG_CAP))
             tail = stream.read(LOG_CAP)
-        extra: dict = {}
-        if artifacts is not None:
-            extra = {"artifacts": []}
-            if status == "passed":
-                try:
-                    tail, extra = pack_artifacts(repo_dir, artifacts, tail)
-                except ArtifactLimit:
-                    status = "too_large"
+        extra: dict = {"artifacts": []} if artifacts is not None else {}
+        if artifacts is not None and status == "passed":
+            try:
+                tail, extra = pack_artifacts(repo_dir, artifacts, tail)
+            except ArtifactLimit:
+                status = "too_large"
         header = {"task": task_id, "repo": body["repo"], "sha": body.get("sha"), "status": status, "exit_code": code,
-                  "seconds": round(time.monotonic() - began, 1), "toolchain": toolchain(xenv), "host": host_id(),
+                  "seconds": round(time.monotonic() - began, 1), "toolchain": toolchain(repo_dir, xenv, tools), "host": host_id(),
                   "attempt": attempt, "log_bytes": log_bytes, "log_sha256": hashlib.sha256(tail).hexdigest(),
                   "truncated": log_bytes > LOG_CAP, "finished_at": now().isoformat(timespec="seconds"), "platform": PLATFORM, **extra}
         if PLATFORM == "macos":
-            header["xcresult"] = xcresults(work, began, **({"extra_env": xenv} if xenv else {}))
+            header["xcresult"] = xcresults(repo_dir, began, **({"extra_env": xenv} if xenv else {}))
         return {"header": header, "log": tail, "stop": beat.stop}
     finally:
         shutil.rmtree(work, ignore_errors=True)
@@ -475,7 +508,7 @@ class Simulator:
     """一次性的 iPhone 模擬器：最新的 iOS runtime（或 body.runtime 指定的版本開頭），跑完刪掉。"""
 
     def __init__(self, task_id: str, runtime=None, extra_env: dict | None = None):
-        self.env = {**os.environ, **extra_env} if extra_env else None
+        self.env = extra_env or {}
         listed = json.loads(simctl("list", "runtimes", "available", "-j", env=self.env))["runtimes"]
         ios = [r for r in listed if r.get("platform", r.get("name", "")).startswith("iOS") and r.get("isAvailable", True)
                and (not runtime or str(r.get("version", "")).startswith(str(runtime)))]
@@ -499,22 +532,25 @@ class Simulator:
 
 
 def simctl(*args: str, timeout: int = 300, env: dict | None = None) -> str:
-    done = subprocess.run(["xcrun", "simctl", *args], capture_output=True, text=True, timeout=timeout, env=env)
+    cmd, outer = security.native_command(security.native_user(), ["/usr/bin/xcrun", "simctl", *args], env or {})
+    done = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=outer)
     if done.returncode:
         raise OSError(f"simctl {args[0]}：{done.stderr.strip()[:300]}")
     return done.stdout
 
 
-def xcresults(work: Path, began: float, extra_env: dict | None = None) -> list:
+def xcresults(repo_dir: Path, began: float, extra_env: dict | None = None) -> list:
     """這次跑出來的 .xcresult 各一份摘要（xcresulttool get test-results summary），最多 5 份、每份 20 個失敗。"""
-    out, cutoff, run_env = [], time.time() - (time.monotonic() - began) - 5, ({**os.environ, **extra_env} if extra_env else None)
-    for bundle in sorted(work.rglob("*.xcresult")):
-        if bundle.stat().st_mtime < cutoff or len(out) >= 5:
+    src = repo_dir.parent
+    out, cutoff = [], time.time() - (time.monotonic() - began) - 5
+    for bundle in sorted(src.rglob("*.xcresult")):
+        if bundle.is_symlink() or not bundle.is_dir() or bundle.stat().st_mtime < cutoff or len(out) >= 5:
             continue
-        item: dict = {"path": str(bundle.relative_to(work))}
+        item: dict = {"path": str(bundle.relative_to(src.parent))}
         try:
-            done = subprocess.run(["xcrun", "xcresulttool", "get", "test-results", "summary", "--path", str(bundle)],
-                                  capture_output=True, text=True, timeout=300, env=run_env)
+            cmd, env = security.job_command(HOME, repo_dir, ["/usr/bin/xcrun", "xcresulttool", "get", "test-results", "summary",
+                                                             "--path", str(bundle)], extra_env or {})
+            done = subprocess.run(cmd, capture_output=True, text=True, timeout=300, env=env, cwd=repo_dir)
             data = json.loads(done.stdout) if done.returncode == 0 else {}
             item.update({k: data.get(k) for k in ("result", "totalTestCount", "passedTests", "failedTests", "skippedTests",
                                                   "expectedFailures", "devicesAndConfigurations") if k in data})
@@ -528,46 +564,8 @@ def xcresults(work: Path, began: float, extra_env: dict | None = None) -> list:
     return out
 
 
-def safe_glob(pattern) -> bool:
-    return isinstance(pattern, str) and 0 < len(pattern) < 200 and not pattern.startswith("/") and ".." not in Path(pattern).parts
-
-
-class ArtifactLimit(Exception):
-    """建置產物超過封存預算。"""
-
-
 def pack_artifacts(repo_dir: Path, patterns: list, log_tail: bytes) -> tuple[bytes, dict]:
-    """build 的產物（照 glob，只收 repo 裡的一般檔案）和 log 打成 tar.gz；header 列每個產物的路徑、大小、SHA-256。"""
-    root, listed, out = repo_dir.resolve(), {}, io.BytesIO()
-    for pattern in patterns:
-        for path in repo_dir.glob(pattern):
-            real = path.resolve()
-            if path.is_file() and not path.is_symlink() and real.is_relative_to(root):
-                listed[real.relative_to(root).as_posix()] = real
-                if len(listed) > MAX_BUILD_FILES:
-                    raise ArtifactLimit("建置產物檔案數超過上限")
-    remaining = MAX_BUILD_CONTENT - len(log_tail)
-    items = []
-    with tarfile.open(fileobj=out, mode="w:gz") as tar:
-        info = tarfile.TarInfo("build.log")
-        info.size = len(log_tail)
-        tar.addfile(info, io.BytesIO(log_tail))
-        for rel, real in sorted(listed.items()):
-            with os.fdopen(os.open(real, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
-                attrs = os.fstat(stream.fileno())
-                if not stat.S_ISREG(attrs.st_mode) or attrs.st_size > remaining:
-                    raise ArtifactLimit("建置產物超過上限或不是一般檔案")
-                data = stream.read(attrs.st_size)
-            remaining -= len(data)
-            info = tarfile.TarInfo(f"artifacts/{rel}")
-            info.size, info.mode = len(data), stat.S_IMODE(attrs.st_mode) & 0o777
-            tar.addfile(info, io.BytesIO(data))
-            items.append({"path": rel, "bytes": info.size, "sha256": hashlib.sha256(data).hexdigest()})
-            if out.tell() > MAX_PAYLOAD:
-                raise ArtifactLimit("建置產物封存超過上限")
-    if out.tell() > MAX_PAYLOAD:
-        raise ArtifactLimit("建置產物封存超過上限")
-    return out.getvalue(), {"artifacts": items}
+    return security.pack_artifacts(repo_dir, patterns, log_tail, MAX_BUILD_FILES, MAX_BUILD_CONTENT, MAX_PAYLOAD)
 
 
 def with_suppress(fn) -> None:
@@ -610,11 +608,8 @@ def submit(task_id: str, lease: str, sealed: bytes) -> None:
 
 def renew_if_due() -> None:
     """報到的 key 剩不到 RENEW_BEFORE 秒就續；續不了只記 log（到期後 401 再停）。"""
-    try:
-        info = json.loads(ENROLLED.read_text())
-    except (OSError, ValueError):
-        return
-    if (any(os.environ.get(k) for k in KEY_ENV) or float(info.get("expires", 0)) / 1000 - time.time() > RENEW_BEFORE
+    info = read_json(ENROLLED)
+    if (not info or any(os.environ.get(k) for k in KEY_ENV) or float(info.get("expires", 0)) / 1000 - time.time() > RENEW_BEFORE
             or time.time() - float(info.get("renewed_at", 0)) < 3600):  # 效期本來就短於兩天的 key 一小時最多續一次
         return
     info["renewed_at"] = time.time()
@@ -627,12 +622,41 @@ def renew_if_due() -> None:
         log(f"key 續不了：HTTP {code} {reply}")
 
 
+def snapshot_recipient() -> str:
+    """這台的快照公鑰（X25519）；第一次用時加鎖產生私鑰（600），避免 run 與背景 loop 同時覆寫。"""
+    if not SNAPSHOT_KEY.exists():
+        HOME.mkdir(parents=True, exist_ok=True)
+        with (HOME / "snapshot.lock").open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if not SNAPSHOT_KEY.exists():
+                done = subprocess.run(["age-keygen", "-pq=false"], capture_output=True, text=True, timeout=30)
+                if done.returncode:  # 舊版 age（如 Linux apt 1.1）沒有 -pq 參數，本來就只產 X25519
+                    done = subprocess.run(["age-keygen"], capture_output=True, text=True, timeout=30)
+                if done.returncode:
+                    raise OSError(f"age-keygen 失敗：{done.stderr!s:.200}")
+                write_private(SNAPSHOT_KEY, done.stdout)
+    done = subprocess.run(["age-keygen", "-y", str(SNAPSHOT_KEY)], capture_output=True, text=True, timeout=30)
+    recipient = done.stdout.strip()
+    if done.returncode or not RECIPIENT.match(recipient):
+        raise OSError(f"讀不出快照公鑰：{done.stderr!s:.200}")
+    return recipient
+
+
 def claim(kinds: tuple) -> tuple[dict, dict | None]:
     """領一張 kinds 裡的：回傳 (Tower 的回覆, 任務)，喊停或沒任務時任務是 None。任務的 id、lease 已是驗過格式的字串。"""
     renew_if_due()
-    code, reply = call_json("POST", "/v1/claim", {"kinds": list(kinds)})
+    payload: dict = {"kinds": list(kinds)}
+    try:
+        payload["recipient"] = snapshot_recipient()
+    except (OSError, subprocess.SubprocessError) as e:  # 沒有公鑰只領得到沒封存的任務，其他照常
+        log(f"快照公鑰：{e}")
+    installed = ME.resolve().parent == HOME.resolve() and not os.environ.get("TOWER_NO_UPDATE")
+    payload["client"] = {"code": code_hash(), "update": UPDATE_LEVEL if installed else 0}
+    code, reply = call_json("POST", "/v1/claim", payload)
     if code != 200:
         raise OSError(f"領任務失敗：HTTP {code} {reply}")
+    if reply.get("update_required"):  # 封存的任務要新版（快照公鑰）才領得到：叫背景執行緒馬上更新，不等 10 分鐘
+        UPDATE_NOW.set()
     task = reply.get("task")
     if reply.get("stop") or not task:
         return reply, None
@@ -641,6 +665,8 @@ def claim(kinds: tuple) -> tuple[dict, dict | None]:
     task.update(id=str(task.get("id") or ""), lease=str(task.get("lease") or ""))
     if not TASK_ID.match(task["id"]) or not LEASE_RE.match(task["lease"]):  # id 會進路徑和 curl 設定，先擋
         raise ValueError("任務 id 或 lease 格式不對")
+    sealed = task.get("sealed") or {}
+    SEALED[task["id"]] = {k: v for k, v in sealed.items() if SHA.match(str(k)) and SHA.match(str(v))} if isinstance(sealed, dict) else {}
     return reply, task
 
 
@@ -745,19 +771,12 @@ def loop(single: bool = False) -> int:
 
 
 def agent():
-    """code、review、research 的流程、開背景 loop、loop 的自我更新與回報在同目錄的 tower_agent.py（install.sh 一起裝），它用這個模組（T）的 HTTP、驗簽、快照、交件。"""
+    """code、review、research 的流程、開背景 loop、loop 的自我更新與回報、子 session 的報到 token 在同目錄的 tower_agent.py（install.sh 一起裝），它用這個模組（T）的 HTTP、驗簽、快照、交件。"""
     if str(ME.parent) not in sys.path:
         sys.path.insert(0, str(ME.parent))
     import tower_agent
     tower_agent.T = sys.modules[__name__]
     return tower_agent
-
-
-def read_status() -> dict:
-    try:
-        return json.loads(STATUS.read_text())
-    except (OSError, ValueError):
-        return {}
 
 
 def hold(minutes: float) -> int:
@@ -779,37 +798,15 @@ def agent_run() -> int:
     work = agent()
     if not work.ensure_loop():
         return 1
-    if (code := work.in_hand()) is not None:
-        return code
-    print(f"tower: 看進度最多 {WATCH_SECONDS // 60} 分鐘（指令工具的 timeout 請設 10 分鐘；被提早切斷也沒關係，背景照做）", flush=True)
-    deadline, last, ask_at = time.monotonic() + WATCH_SECONDS, None, 0.0
-    while time.monotonic() < deadline:
-        if time.monotonic() >= ask_at:
-            code, wait = work.ask()
-            if code is not None:
-                return code
-            ask_at = time.monotonic() + wait
-        status = read_status()
-        line = f"{status.get('state')}｜做完 {status.get('done', 0)} 張｜目前 {status.get('task') or '-'}｜上一張 {status.get('last') or '-'}"
-        if line != last:
-            print(f"{now().astimezone().strftime('%H:%M:%S')} {line}", flush=True)
-            if status.get("state") == "error":
-                print(f"（錯誤：{status.get('error')}；loop 會自己重試）", flush=True)
-            last = line
-        if status.get("state") == "unauthorized":
-            print(f"Tower 不認這台的 key 了（被撤或過期）：{status.get('error')}。停下，不要重試；跟人說要一張新的報到 token。")
-            return 3
-        if status.get("stopped"):
-            print("Tower 喊停了，這個 session 可以結束。")
-            return 0
-        time.sleep(15)
-    print(f"下一步：再執行 `{sys.executable} {ME} run`，一直重複到這裡說可以結束為止（中間不用問人）。")
-    return 0
+    return work.watch()
 
 
 def ask() -> int:
-    text = sys.stdin.read().strip()
-    if not text or len(text) > 20000:
+    try:
+        text = question_text(sys.stdin)
+    except ValueError:
+        text = ""
+    if not text:
         print("tower: 提問從 stdin 給，1～20000 字", file=sys.stderr)
         return 2
     HOME.mkdir(parents=True, exist_ok=True)
@@ -823,32 +820,52 @@ def ask() -> int:
 def write_private(path: Path, text: str) -> None:
     HOME.mkdir(parents=True, exist_ok=True)
     os.chmod(HOME, 0o700)
-    tmp = path.with_suffix(".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as fh:
-        fh.write(text)
-    os.replace(tmp, path)
+    with tempfile.NamedTemporaryFile(mode="w", dir=HOME, delete=False) as fh:
+        tmp = Path(fh.name)
+        try:
+            fh.write(text)
+            fh.flush()
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
 
 
 def enroll(args: list[str]) -> int:
-    """tower.py enroll <token|-> [--url 網址]：token 換這台的 key，存 KEY_FILE（0600）。token 只能用一次。"""
+    """tower.py enroll [-] [--url 網址]：token 換這台的 key，存 KEY_FILE（0600）。一般報到 token 只能用一次。"""
     global URL
     if "--url" in args:
         i = args.index("--url")
         URL = args[i + 1].strip().rstrip("/") if i + 1 < len(args) else ""
         args = args[:i] + args[i + 2:]
-    token = (sys.stdin.read() if args == ["-"] else (args[0] if args else os.environ.get("TOWER_ENROLL_TOKEN", ""))).strip()
-    if not re.fullmatch(r"rte_[0-9a-f]{32}", token) or not URL.startswith("https://"):
-        print("tower: 用法 tower.py enroll <rte_ 開頭的 token> --url https://<Tower 網址>", file=sys.stderr)
+    if args not in ([], ["-"]):
+        print("tower: 報到請從 stdin 或隱藏提示輸入 token", file=sys.stderr)
         return 2
-    HOME.mkdir(parents=True, exist_ok=True)
-    (HOME / "url").write_text(URL + "\n")
+    try:
+        URL = security.https_origin(URL)
+    except ValueError:
+        print("tower: 報到需要 HTTPS Tower 網址", file=sys.stderr)
+        return 2
+    if args == ["-"]:
+        token = sys.stdin.readline(128).strip()
+    elif os.environ.get("TOWER_ENROLL_TOKEN"):
+        token = os.environ["TOWER_ENROLL_TOKEN"].strip()
+    elif sys.stdin.isatty():
+        token = getpass.getpass("報到 token：").strip()
+    else:
+        print("tower: 請用 enroll - 從 stdin 讀報到 token", file=sys.stderr)
+        return 2
+    if not re.fullmatch(r"rte_[0-9a-f]{32}", token):
+        print("tower: 報到 token 格式不符", file=sys.stderr)
+        return 2
     name = f"{PLATFORM} {os.uname()[1][:40]} {host_id()[:8]}"
     code, reply = call_json("POST", "/v1/enroll", {"token": token, "name": name})
-    if code != 201 or not str(reply.get("key", "")).startswith("rtk_"):
-        print(f"tower: 報到失敗 HTTP {code} {reply.get('error')}（token 過期、用完或作廢；要一張新的）", file=sys.stderr)
+    if code != 201 or not re.fullmatch(r"rtk_[0-9a-f]{64}", str(reply.get("key", ""))):
+        print(f"tower: 報到失敗 HTTP {code}（token 過期、用完或作廢；要一張新的）", file=sys.stderr)
         return 1
-    write_private(KEY_FILE, reply.pop("key") + "\n")
+    key = reply.pop("key")
+    write_private(HOME / "key-binding.json", json.dumps(security.binding(key, URL)))
+    write_private(KEY_FILE, key + "\n")
+    write_private(HOME / "url", URL + "\n")
     write_private(ENROLLED, json.dumps(reply))
     write_status(state="idle", stopped=False, error=None)
     log(f"報到成功：{reply.get('account')} key {reply.get('key_id')}")
@@ -859,18 +876,6 @@ def enroll(args: list[str]) -> int:
         print(f"tower: 注意：這台是 {PLATFORM}，但 key 只准 {reply.get('platforms')}，領不到任務。", file=sys.stderr)
     print(f"下一步：執行 `{sys.executable} {ME} run --loop`（timeout 600000），照它最後一行說的做。" if reply.get("kinds") else
           f"這把 key 只回報用量、不領工作，不用執行 run。下一步：`{sys.executable} ~/.claude/cloud-inbox/report.py send`。")
-    return 0
-
-
-def child_token(args: list[str]) -> int:
-    """替自己開的子 session 申請一張報到 token（帳號同自己、權限不超過自己）；印在最後一行，寫進子 session 的第一句話。"""
-    ttl = int(args[args.index("--ttl") + 1]) if "--ttl" in args else 600
-    code, reply = call_json("POST", "/v1/enroll-tokens", {"ttl_seconds": ttl, "note": f"子 session（{host_id()[:8]} 申請）"})
-    if code != 201:
-        print(f"tower: 申請不到 HTTP {code} {reply}", file=sys.stderr)
-        return 1
-    print(f"tower: 子 session 用的報到 token（{reply['id']}，{ttl // 60} 分鐘內、只能用一次，帳號 {reply['account']}）：")
-    print(f"讀 {URL}/start 照做，報到 token 是 {reply['token']}")
     return 0
 
 
@@ -885,7 +890,7 @@ if __name__ == "__main__":
     if sys.argv[1:2] == ["enroll"]:
         sys.exit(enroll(sys.argv[2:]))
     if sys.argv[1:2] == ["child-token"]:
-        sys.exit(child_token(sys.argv[2:]))
+        sys.exit(agent().child_token(sys.argv[2:]))
     if sys.argv[1:3] == ["run", "--loop"]:
         rest = sys.argv[3:]
         if rest[:1] == ["--minutes"] and len(rest) == 2 and re.fullmatch(r"\d+(\.\d+)?", rest[1]) and 0 < float(rest[1]) <= 600:
@@ -897,6 +902,8 @@ if __name__ == "__main__":
         sys.exit(getattr(release, sys.argv[1])(sys.modules[__name__], sys.argv[2:]))
     commands = {"run": agent_run, "loop": loop, "once": lambda: loop(single=True), "status": show_status, "ask": ask,
                 "beat": lambda: agent().agent_beat()}
+    if sys.argv[1:2] == ["task-exec"]:
+        sys.exit(agent().task_exec(sys.argv[2:]))
     if len(sys.argv) >= 2 and sys.argv[1] == "done":
         sys.exit(agent().agent_done(sys.argv[2:]))
     if len(sys.argv) != 2 or sys.argv[1] not in commands:

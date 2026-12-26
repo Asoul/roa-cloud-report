@@ -1,0 +1,432 @@
+"""Credential, export, and job boundaries shared by the installed Tower clients."""
+from __future__ import annotations
+
+import grp
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import stat
+import subprocess
+from contextlib import ExitStack, contextmanager
+import shutil
+import tarfile
+import tempfile
+import sys
+import zipfile
+from urllib.parse import urlsplit
+
+ORIGIN = re.compile(r"https://(?:[a-z0-9.-]+|\[[0-9a-f:]+\])(?::[0-9]{1,5})?/?", re.I | re.ASCII)
+UPDATE_FILES = ("tower_security.py", "tower_agent.py", "tower.py", "release.py", "report.py")  # 簽章與更新共用，先換相依檔
+
+
+@contextmanager
+def open_regular_beneath(root: Path, relative: Path):
+    """Open a regular export input without following links in any component."""
+    if relative.is_absolute() or ".." in relative.parts or not relative.parts:
+        raise ValueError("expected a relative file path")
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    directory = os.open(root, directory_flags)
+    try:
+        for component in relative.parts[:-1]:
+            child = os.open(component, directory_flags, dir_fd=directory)
+            os.close(directory)
+            directory = child
+        fd = os.open(relative.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            raise ValueError("expected a regular file")
+        with os.fdopen(fd, "rb") as stream:
+            yield stream
+    finally:
+        os.close(directory)
+
+
+def safe_glob(pattern) -> bool:
+    return isinstance(pattern, str) and 0 < len(pattern) < 200 and not pattern.startswith("/") and ".." not in Path(pattern).parts
+
+
+class ArtifactReader:
+    """Hash exactly the bytes consumed by tar, including when the input is changing."""
+
+    def __init__(self, stream):
+        self.stream, self.digest = stream, hashlib.sha256()
+
+    def read(self, count: int = -1) -> bytes:
+        data = self.stream.read(count)
+        self.digest.update(data)
+        return data
+
+
+class ArtifactLimit(Exception):
+    """建置產物超過封存預算。"""
+
+
+def pack_artifacts(repo_dir: Path, patterns: list, log_tail: bytes, max_files: int, max_content: int, max_payload: int) -> tuple[bytes, dict]:
+    """build 的產物（照 glob，只收 repo 裡的一般檔案）和 log 打成 tar.gz；header 列每個產物的路徑、大小、SHA-256。"""
+    names = set()
+    for pattern in filter(safe_glob, patterns):
+        for path in repo_dir.glob(pattern):
+            if not path.is_symlink() and path.is_file():
+                names.add(path.relative_to(repo_dir))
+                if len(names) > max_files:
+                    raise ArtifactLimit("建置產物檔案數超過上限")
+    remaining = max_content - len(log_tail)
+    items, out = [], io.BytesIO()
+    with tarfile.open(fileobj=out, mode="w:gz") as tar:
+        info = tarfile.TarInfo("build.log")
+        info.size = len(log_tail)
+        tar.addfile(info, io.BytesIO(log_tail))
+        for relative in sorted(names):
+            with ExitStack() as stack:
+                try:
+                    stream = stack.enter_context(open_regular_beneath(repo_dir, relative))
+                except (OSError, ValueError):
+                    continue
+                attrs = os.fstat(stream.fileno())
+                remaining -= attrs.st_size
+                if remaining < 0:
+                    raise ArtifactLimit("建置產物內容超過上限")
+                info = tarfile.TarInfo(f"artifacts/{relative}")
+                info.size, info.mode = attrs.st_size, stat.S_IMODE(attrs.st_mode) & 0o777
+                reader = ArtifactReader(stream)
+                tar.addfile(info, reader)
+                items.append({"path": relative.as_posix(), "bytes": info.size, "sha256": reader.digest.hexdigest()})
+                if out.tell() > max_payload:
+                    raise ArtifactLimit("建置產物封存超過上限")
+    if out.tell() > max_payload:
+        raise ArtifactLimit("建置產物封存超過上限")
+    return out.getvalue(), {"artifacts": items}
+
+
+def curl_quote(value: str) -> str:
+    if any(c in value for c in "\r\n\x00"):
+        raise ValueError("curl 設定值含控制字元")
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def question_text(stream, limit: int = 20_000) -> str:
+    """Apply strip() and the character limit without buffering unbounded stdin."""
+    chunks, seen, end = [], 0, 0
+    while chunk := stream.read(4096):
+        if not seen:
+            chunk = chunk.lstrip()
+        trimmed = chunk.rstrip()
+        if trimmed:
+            end = seen + len(trimmed)
+            if end > limit:
+                raise ValueError("提問過長")
+        if seen < limit and chunk:
+            chunks.append(chunk[:limit - seen])
+        seen += len(chunk)
+    return "".join(chunks)[:end]
+
+
+def https_origin(url: str) -> str:
+    if not ORIGIN.fullmatch(url):
+        raise ValueError("Tower 網址需為單一 HTTPS origin")
+    parsed = urlsplit(url)
+    host = parsed.hostname or ""
+    if ":" in host:
+        host = "[" + host + "]"
+    port = parsed.port
+    return "https://" + host + (f":{port}" if port not in (None, 443) else "")
+
+
+def private_text(path: Path) -> str:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "r", encoding="utf-8") as fh:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise ValueError("憑證須為自己擁有的私用一般檔案")
+        text = fh.read(4097)
+        if len(text) > 4096:
+            raise ValueError("憑證檔案大小不符")
+        return text.strip()
+
+
+def binding(key: str, url: str) -> dict:
+    return {"origin": https_origin(url), "sha256": hashlib.sha256(key.encode()).hexdigest()}
+
+
+def file_key(path: Path, url: str) -> str:
+    key = private_text(path)
+    if not re.fullmatch(r"rtk_[a-f0-9]{64}", key):
+        raise ValueError("報到 key 格式不符")
+    saved = json.loads(private_text(path.with_name("key-binding.json")))
+    if saved != binding(key, url):
+        raise ValueError("報到 key 與目的站未綁定，請在正確的站重新報到")
+    return key
+
+
+def static_key(key: str, url: str) -> str:
+    if https_origin(os.environ.get("TOWER_KEY_ORIGIN", "")) != https_origin(url):
+        raise ValueError("靜態 key 只可傳給 TOWER_KEY_ORIGIN 指定的站")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,200}", key):
+        raise ValueError("靜態 key 格式不符")
+    return key
+
+
+SYSTEM_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+
+def native_user():
+    name = os.environ.get("TOWER_JOB_USER")
+    if sys.platform != "darwin" or not name:
+        return None
+    if not re.fullmatch(r"[a-z_][a-z0-9_-]{0,30}", name):
+        raise ValueError("TOWER_JOB_USER 名稱不合法")
+    user = pwd.getpwnam(name)
+    privileged = {grp.getgrnam(group).gr_gid for group in ("admin", "wheel")}
+    if user.pw_uid in (0, os.geteuid()) or privileged.intersection(os.getgrouplist(name, user.pw_gid)):
+        raise ValueError("TOWER_JOB_USER 須為與 runner 分開的非管理員帳號")
+    return user
+
+
+def native_command(user, argv: list[str], extra: dict) -> tuple[list[str], dict]:
+    if user is None:
+        raise OSError("原生模擬器工作需要獨立的 TOWER_JOB_USER")
+    env = {"PATH": SYSTEM_PATH, "LANG": "C", **extra, "HOME": user.pw_dir, "USER": user.pw_name, "LOGNAME": user.pw_name}
+    return (["/usr/bin/sudo", "-n", "-H", "-u", user.pw_name, "--", "/usr/bin/env", "-i",
+             *(f"{k}={v}" for k, v in env.items()), *argv], {"PATH": "/usr/bin:/bin"})
+
+
+def native_workspace(user) -> Path:
+    """Only src is shared. Keep the broker's archive, inputs and output handles private."""
+    work = Path(tempfile.mkdtemp(prefix="roa-tower-native-", dir="/private/tmp"))
+    src = work / "src"
+    src.mkdir(mode=0o700)
+    acl = ("allow read,write,append,execute,delete_child,readattr,writeattr,readextattr,writeextattr,"
+           "readsecurity,file_inherit,directory_inherit")
+    try:
+        for name in (user.pw_name, pwd.getpwuid(os.geteuid()).pw_name):
+            subprocess.run(["/bin/chmod", "+a", f"user:{name} {acl}", str(src)], check=True)
+    except BaseException:
+        src.rmdir()
+        work.rmdir()
+        raise
+    return work
+
+
+def is_native_workspace(work: Path) -> bool:
+    return work.parent == Path("/private/tmp") and work.name.startswith("roa-tower-native-")
+
+
+TOOLS_MOUNT = "/opt/roa-tools"  # body.tools 在沙盒裡的位置（唯讀）；python 的 bin 排在 PATH 最前面
+TOOL_HOSTS = {"python": {"github.com"}, "wheel": {"files.pythonhosted.org"}, "deb": {"archive.ubuntu.com", "security.ubuntu.com"}}
+PYTHON_REDIRECT_HOSTS = TOOL_HOSTS["python"] | {"release-assets.githubusercontent.com"}
+TOOL_BYTES, TOOLSETS_KEPT = 1 << 30, 3  # 一份工具下載總量上限；留最近用過的幾份
+
+
+def _tool_url_allowed(url: str, hosts: set[str]) -> bool:
+    origin = re.match(r"https://([^/?#]+)", url, re.I | re.ASCII)
+    return bool(origin and origin[1].lower() in hosts and not re.search(r"[^!-~]|\\", url))
+
+
+def tool_list(tools) -> list[dict]:
+    """body.tools（Mini 簽過）：[{kind, url, sha256}]，各類只收固定的 HTTPS 站，最多一個 python，wheel 要有 python。"""
+    if sys.platform != "linux":
+        raise ValueError("tools 只在 Linux 準備")
+    if not isinstance(tools, list) or not 0 < len(tools) <= 64:
+        raise ValueError("tools 要是 1–64 項的清單")
+    for item in tools:
+        if (not isinstance(item, dict) or set(item) != {"kind", "url", "sha256"}
+                or not all(isinstance(value, str) for value in item.values())
+                or item["kind"] not in TOOL_HOSTS or not _tool_url_allowed(item["url"], TOOL_HOSTS[item["kind"]])
+                or not re.fullmatch(r"[0-9a-f]{64}", item["sha256"])):
+            raise ValueError("工具項目的類型、網址或雜湊不對")
+    kinds = [item["kind"] for item in tools]
+    if kinds.count("python") > 1 or ("wheel" in kinds and "python" not in kinds):
+        raise ValueError("tools 最多一個 python，有 wheel 就要有 python")
+    return tools
+
+
+def _fetch_tool(item: dict, dest: Path, budget: int) -> int:
+    url, kind = item["url"], item["kind"]
+    hosts = PYTHON_REDIRECT_HOSTS if kind == "python" else TOOL_HOSTS[kind]
+    downloaded = 0
+    for _ in range(6):
+        if downloaded >= budget:
+            raise OSError("工具已達下載大小上限")
+        done = subprocess.run(
+            ["curl", "-q", "--globoff", "-fsS", "--proto", "=https", "--retry", "2", "--max-time", "900",
+             "--max-filesize", str(budget - downloaded), "-o", str(dest), "-w", "%{http_code}\n%{redirect_url}", "-K", "-"],
+            input=f"url = {curl_quote(url)}\n".encode("ascii"), capture_output=True, timeout=960,
+        )
+        downloaded += dest.stat().st_size if dest.exists() else 0
+        if done.returncode or downloaded > budget:
+            raise OSError(f"{dest.name} 下載失敗或超過大小上限（curl {done.returncode}）")
+        status, _, url = done.stdout.decode("ascii").partition("\n")
+        if status == "200":
+            _verify_tool(dest, item["sha256"])
+            return downloaded
+        if status not in ("301", "302", "303", "307", "308") or not _tool_url_allowed(url, hosts):
+            raise OSError(f"{dest.name} 轉址不符（HTTP {status}）")
+        dest.unlink(missing_ok=True)
+    raise OSError(f"{dest.name} 轉址過多")
+
+
+def _verify_tool(path: Path, expected: str) -> None:
+    digest = hashlib.sha256()
+    with open_regular_beneath(path.parent, Path(path.name)) as stream:
+        while chunk := stream.read(1 << 20):
+            digest.update(chunk)
+    if digest.hexdigest() != expected:
+        raise OSError(f"工具雜湊不合：{path.name}")
+
+
+def _unpack_wheel(path: Path, site: Path) -> None:
+    """wheel 是 zip：照 wheel 格式解到 site-packages（.data 只收 purelib、platlib），不執行任何套件的程式。"""
+    with zipfile.ZipFile(path) as wheel:
+        for info in wheel.infolist():
+            parts = Path(info.filename).parts
+            if info.filename.startswith("/") or "\\" in info.filename or ".." in parts:
+                raise OSError(f"wheel 有不安全的路徑：{path.name}")
+            if parts and parts[0].endswith(".data"):
+                if len(parts) < 3 or parts[1] not in ("purelib", "platlib"):
+                    continue
+                parts = parts[2:]
+            target = site.joinpath(*parts)
+            if info.is_dir() or not parts:
+                continue
+            if target.resolve() != target:
+                raise OSError(f"wheel 有不安全的路徑：{path.name}")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with wheel.open(info) as src, target.open("wb") as out:
+                shutil.copyfileobj(src, out)
+            target.chmod(0o755 if (info.external_attr >> 16) & 0o111 else 0o644)
+
+
+def _install_debs(debs: list[Path]) -> None:
+    """deb 裝進系統（沙盒唯讀看得到 /usr）：已是同一版的略過。"""
+    want = []
+    for deb in debs:
+        name, version = subprocess.run(["/usr/bin/dpkg-deb", "-f", str(deb), "Package", "Version"], capture_output=True,
+                                       text=True, check=True, timeout=60).stdout.replace("Package: ", "").replace("Version: ", "").split()
+        have = subprocess.run(["/usr/bin/dpkg-query", "-W", "-f", "${Status} ${Version}", name], capture_output=True, text=True, timeout=60)
+        if have.stdout != f"install ok installed {version}":
+            want.append(str(deb))
+    if want:
+        sudo = [] if os.geteuid() == 0 else ["/usr/bin/sudo", "-n"]
+        done = subprocess.run([*sudo, "/usr/bin/env", "DEBIAN_FRONTEND=noninteractive", "/usr/bin/dpkg", "-i", *want],
+                              capture_output=True, text=True, timeout=600)
+        if done.returncode:
+            raise OSError(f"dpkg 裝不起來：{(done.stderr or done.stdout).strip()[-300:]}")
+
+
+def prepare_tools(tower_home: Path, tools) -> Path:
+    """回傳沙盒唯讀的工具目錄。格式錯誤丟 ValueError，準備失敗丟 OSError。"""
+    items = tool_list(tools)
+    if not hasattr(tarfile, "data_filter"):
+        raise OSError("主機的 Python 缺少 tarfile.data_filter，無法安全解開工具包")
+    root = tower_home / "tools"
+    if root.is_symlink():
+        raise OSError("工具目錄不合法")
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    dest = root / hashlib.sha256(json.dumps(items, sort_keys=True).encode()).hexdigest()[:16]
+    ordered = sorted(items, key=lambda i: ("python", "wheel", "deb").index(i["kind"]))
+    debs = [(f"{index}.deb", item["sha256"]) for index, item in enumerate(ordered) if item["kind"] == "deb"]
+    with (root / ".lock").open("a") as lock:
+        import fcntl
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            if dest.is_symlink():
+                raise OSError("工具目錄不合法")
+            if dest.is_dir():
+                for name, digest in debs:
+                    _verify_tool(dest / name, digest)
+                _install_debs([dest / name for name, _ in debs])
+                os.utime(dest)
+                return dest
+            with tempfile.TemporaryDirectory(prefix=".new-", dir=root) as temporary:
+                work = Path(temporary).resolve()
+                tree, budget = work / "tree", TOOL_BYTES
+                tree.mkdir()
+                for index, item in enumerate(ordered):
+                    got = work / f"{index}.{item['kind']}"
+                    budget -= _fetch_tool(item, got, budget)
+                    if item["kind"] == "python":
+                        with tarfile.open(got) as tar:
+                            tar.extractall(tree, filter="data")
+                        sites = list(tree.glob("python/lib/python3.*/site-packages"))
+                        if len(sites) != 1 or not (tree / "python/bin").is_dir():
+                            raise OSError("python 工具包不是 install_only 的格式")
+                    elif item["kind"] == "wheel":
+                        _unpack_wheel(got, sites[0])
+                    else:
+                        got.rename(tree / got.name)
+                _install_debs([tree / name for name, _ in debs])
+                tree.rename(dest)
+        except (tarfile.TarError, zipfile.BadZipFile, EOFError, subprocess.SubprocessError, ValueError) as e:
+            raise OSError(f"工具準備失敗（{type(e).__name__}）") from e
+        sets = sorted((p for p in root.iterdir() if re.fullmatch("[0-9a-f]{16}", p.name) and p.is_dir()), key=lambda p: -p.stat().st_mtime)
+        for old in sets[TOOLSETS_KEPT:]:
+            shutil.rmtree(old, ignore_errors=True)
+    return dest
+
+
+def job_command(tower_home: Path, repo: Path, argv: list[str], extra: dict, tools: Path | None = None) -> tuple[list[str], dict]:
+    """Build an OS-isolated command. Mount the task source, never the broker's state or home; tools (prepare_tools) read-only."""
+    src = repo.parent
+    work = src.parent
+    native = is_native_workspace(work)
+    if (src.name != "src" or (not native and work.parent not in (tower_home / "work", tower_home / "agent"))
+            or any(p.is_symlink() for p in (repo, src, work, work.parent))):
+        raise ValueError("任務工作目錄不合法")
+    if native:
+        if work.stat().st_uid != os.geteuid() or work.stat().st_mode & 0o022:
+            raise ValueError("原生任務工作目錄權限不符")
+        return native_command(native_user(), argv, {**extra, "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "safe.directory",
+                                                   "GIT_CONFIG_VALUE_0": str(repo)})
+    if tools is not None and (sys.platform != "linux" or tools.parent != tower_home / "tools" or tools.name == ".."
+                              or tools.parent.is_symlink() or tools.is_symlink() or not tools.is_dir()):
+        raise ValueError("工具目錄不合法")
+    src, work = src.resolve(), work.resolve()
+    home, tmp = work / "job-home", work / "job-tmp"
+    for path in (home, tmp):
+        path.mkdir(mode=0o700, exist_ok=True)
+        if path.is_symlink():
+            raise ValueError("任務暫存目錄不合法")
+    system = ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/opt/homebrew"]
+    if sys.platform == "darwin":
+        system.extend(["/System/Library", "/System/Applications", "/Applications", "/Library/Developer"])
+        if Path("/Library/Developer/CommandLineTools/usr/bin/git").is_file():
+            extra = {"DEVELOPER_DIR": "/Library/Developer/CommandLineTools", **extra}
+    if any(tower_home.resolve().is_relative_to(Path(path).resolve()) for path in system):
+        raise ValueError("Tower 憑證目錄不可放在要給任務讀取的工具目錄")
+    env = {"PATH": SYSTEM_PATH, "LANG": "C", **extra,
+           "HOME": str(home), "TMPDIR": str(tmp), "XDG_CONFIG_HOME": str(home / ".config"), "GIT_CONFIG_NOSYSTEM": "1"}
+    if tools is not None and (tools / "python/bin").is_dir():
+        env["PATH"] = f"{TOOLS_MOUNT}/python/bin:{env['PATH']}"
+    # Only the inner process sees task-specified loader/shell variables.
+    command = ["/usr/bin/env", "-i", *(f"{k}={v}" for k, v in env.items()), *argv]
+    outer = {"PATH": "/usr/bin:/bin"}
+    if sys.platform == "linux" and os.access("/usr/bin/bwrap", os.X_OK):
+        flags = ["/usr/bin/bwrap", "--unshare-all", "--die-with-parent", "--new-session", "--cap-drop", "ALL",
+                 "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]
+        for name in (*system, "/etc/ld.so.cache", "/etc/alternatives", "/etc/passwd", "/etc/group"):
+            path = Path(name)
+            if path.is_symlink():
+                flags += ["--symlink", os.readlink(path), name]
+            elif path.exists():
+                flags += ["--ro-bind", name, name]
+        for path in (src, home, tmp):
+            flags += ["--bind", str(path), str(path)]
+        if tools is not None:
+            flags += ["--ro-bind", str(tools.resolve()), TOOLS_MOUNT]
+        return [*flags, "--chdir", str(repo.resolve()), "--", *command], outer
+    if sys.platform == "darwin" and os.access("/usr/bin/sandbox-exec", os.X_OK):
+        # Allow-listed filesystem and default-deny IPC. XPC/launch services outside the
+        # sandbox must not run task code on its behalf using the broker's identity.
+        reads = " ".join(f"(subpath {json.dumps(p)})" for p in system)
+        writable = " ".join(f"(subpath {json.dumps(str(p))})" for p in (src, home, tmp))
+        profile = ('(version 1)(deny default)(import "dyld-support.sb")(allow process-exec process-fork)(allow file-read-metadata)'
+                   f"(allow file-read* file-map-executable {reads} {writable})"
+                   f"(allow file-write* {writable} (literal \"/dev/null\"))"
+                   '(allow file-read* (literal "/dev/null") (literal "/dev/urandom") (literal "/dev/random"))'
+                   '(allow sysctl-read (sysctl-name-prefix "hw.") (sysctl-name "kern.argmax" "kern.osrelease" "kern.osversion"))')
+        return ["/usr/bin/sandbox-exec", "-p", profile, *command], outer
+    raise OSError("這台沒有可用的任務隔離工具（Linux bubblewrap、macOS sandbox-exec）")

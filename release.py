@@ -2,9 +2,11 @@
 """Roa Tower 的發版（雲端端）：把一個專案的原始碼和建置好的靜態網站加密送給 Mini，Mini 審過才存 GitHub、部署 Cloudflare Pages。
 tower.py 的 publish、replies 指令用這支（install.sh 裝在 ~/.roa-tower/release.py）。只用 Python 標準庫、curl、age、openssl。
 
-  tower.py publish <專案> <目錄> [--dist <建置目錄>] [--version <版本>] [--note <說明>] [--preview]
-      <目錄> 是原始碼（git repo 就照 git ls-files，否則略過 node_modules、dist 等）；建置目錄預設 <目錄>/dist，要先建置好。
-      --preview：只上測試網址，不上正式網址。送出後 Mini 約 10～30 分鐘內處理。
+  tower.py publish <專案> <目錄> [--dist <建置目錄>] [--version <版本>] [--note <說明>] [--production]
+      <目錄> 是原始碼（git repo 就照 git ls-files，否則略過 node_modules、dist 等）；建置目錄預設 <目錄>/dist，要先建置好
+      （Mini 不用它：Mini 在沙箱裡從原始碼重建、跑測試，只部署自己建的；送來的 dist 只用來先擋檔案規則）。
+      預設只上測試網址。--production：請 Mini 也上正式網址；要那個專案在 Mini 准了才會上，否則照樣只上測試網址
+      （Mini 回覆會說）。--preview 是舊寫法，等於預設。送出後 Mini 約 10～40 分鐘內處理。
   tower.py replies [--wait <分鐘>]
       看 Mini 給這台的回覆（發版結果、公告）：驗 Mini 的簽章、用這台的回覆金鑰解開，印出後從 Tower 刪掉（副本留在 ~/.roa-tower/replies/）。
       --wait：還沒有新回覆就每 30 秒再看一次，最多等這麼久（最多 8 分鐘，指令工具的 timeout 設 10 分鐘）。
@@ -27,6 +29,7 @@ import tarfile
 import tempfile
 import time
 from pathlib import Path
+from tower_security import open_regular_beneath
 
 PROJECT_RE = re.compile(r"\A[a-z0-9][a-z0-9-]{0,40}\Z")
 VERSION_RE = re.compile(r"\A[0-9A-Za-z][0-9A-Za-z.+_-]{0,39}\Z")
@@ -38,6 +41,9 @@ BLOCK_TOP = {".github", ".gitea", ".forgejo", ".circleci", ".gitlab", ".claude",
              ".husky", ".githooks", ".devcontainer", ".vscode", ".idea", ".wrangler", "mini", ".git"}
 BLOCK_NAMES = {".gitlab-ci.yml", ".pre-commit-config.yaml", ".envrc", ".npmrc", ".yarnrc", ".yarnrc.yml", ".gitmodules",
                ".gitignore", ".gitattributes", "wrangler.toml", "wrangler.json", "wrangler.jsonc", ".mcp.json", "lefthook.yml"}
+# agent 的指示檔（任何深度、不分大小寫）：發版分支之後可能有 Mini 的 agent 在上面工作，雲端不能替它寫指示
+AGENT_DOCS = {"agents.md", "claude.md", "gemini.md", "codex.md", "copilot-instructions.md", ".cursorrules", ".windsurfrules",
+              ".clinerules", ".aider.conf.yml", "claude.local.md"}
 BLOCK_SUFFIX = (".pem", ".key", ".p12", ".pfx", ".keystore", ".jks", ".age")
 LIFECYCLE = {"preinstall", "install", "postinstall", "prepare", "preprepare", "postprepare", "prepack", "postpack",
              "prepublish", "prepublishOnly", "publish", "postpublish", "dependencies"}
@@ -54,27 +60,53 @@ def excluded(rel: list[str]) -> str | None:
     name = low[-1]
     if low[0] in BLOCK_TOP or any(p in BLOCK_TOP - {"mini"} for p in low):
         return f"不收 {rel[0]}/（CI、hook、agent 或 Mini 自己的設定）"
+    if name in AGENT_DOCS:
+        return "不收 agent 的指示檔（AGENTS.md、CLAUDE.md、GEMINI.md 等；打包時自動略過）"
     if name in BLOCK_NAMES or name.startswith(".env") or name.endswith(BLOCK_SUFFIX) or name.startswith(("id_rsa", "id_ed25519")):
         return "不收這種檔（CI、hook、部署設定或可能是秘密）"
     return None
 
 
+BAD_VER_PREFIX = ("http:", "https:", "file:", "git:", "git+", "github:", "gitlab:", "bitbucket:", "ssh:")
+
+
 def _bad_lock_urls(doc) -> list[str]:
     if not isinstance(doc, dict):
         return ["不是物件"]
-    bad, stack = [], [doc.get("packages"), doc.get("dependencies")]
-    while stack:
-        sec = stack.pop()
-        if not isinstance(sec, dict):
+    bad = []
+    for root_key in ("packages", "dependencies"):
+        sec = doc.get(root_key)
+        if sec is None:
             continue
-        for pkg in sec.values():
-            if not isinstance(pkg, dict):
-                continue
-            url = pkg.get("resolved")
-            if url is not None and not (isinstance(url, str) and url.startswith("https://registry.npmjs.org/")):
-                bad.append(str(url)[:120])
-            if isinstance(pkg.get("dependencies"), dict):
-                stack.append(pkg["dependencies"])
+        if not isinstance(sec, dict):
+            bad.append(f"{root_key} 不是物件")
+            continue
+        stack = [(root_key == "packages", sec)]
+        while stack:
+            is_pkgs, cur = stack.pop()
+            for key, pkg in cur.items():
+                if is_pkgs and key == "":
+                    continue
+                if not isinstance(pkg, dict):
+                    bad.append(f"{key} 不是物件")
+                    continue
+                if pkg.get("link"):
+                    bad.append(f"{key} 不收 link")
+                url = pkg.get("resolved")
+                if url is not None:
+                    if not (isinstance(url, str) and url.startswith("https://registry.npmjs.org/")):
+                        bad.append(str(url)[:120])
+                elif not pkg.get("inBundle") and not pkg.get("bundled"):
+                    bad.append(f"{key} 缺少 resolved")
+                ver = pkg.get("version")
+                if ver is not None and (not isinstance(ver, str) or "://" in ver or ver.lower().startswith(BAD_VER_PREFIX)):
+                    bad.append(str(ver)[:120])
+                deps = pkg.get("dependencies")
+                if deps is not None and not is_pkgs:
+                    if isinstance(deps, dict):
+                        stack.append((False, deps))
+                    else:
+                        bad.append(f"{key}.dependencies 不是物件")
     return bad
 
 
@@ -161,18 +193,23 @@ def pack(root: Path, dist: Path) -> tuple[bytes, list[tuple[str, int]]]:
     if skipped:
         print(f"tower: 略過 {len(skipped)} 個 Mini 不收的檔（CI、hook、agent 設定、.gitignore、秘密類）：" +
               "、".join(n[len("source/"):] for n, _ in skipped[:15]) + ("…" if len(skipped) > 15 else ""))
+    if dist.is_symlink():
+        raise SystemExit("tower: 建置目錄不能是符號連結")
     members += [(f"dist/{p.relative_to(dist).as_posix()}", p) for p in sorted(dist.rglob("*"))
                 if (p.is_symlink() or p.is_file()) and p.name != ".DS_Store"]
-    if links := [str(p) for _, p in members if p.is_symlink()]:
-        raise SystemExit(f"tower: 不收符號連結：{', '.join(links[:5])}")
-    raw = io.BytesIO()
+    raw, entries = io.BytesIO(), []
     with tarfile.open(fileobj=raw, mode="w", format=tarfile.PAX_FORMAT) as tar:
         for name, path in members:
-            data = path.read_bytes()
+            base = dist if name.startswith("dist/") else root
             info = tarfile.TarInfo(name)
-            info.size, info.mode, info.mtime = len(data), 0o644, 0
-            tar.addfile(info, io.BytesIO(data))
-    return raw.getvalue(), [(name, path.stat().st_size) for name, path in members]
+            try:
+                with open_regular_beneath(base, path.relative_to(base)) as stream:
+                    info.size = os.fstat(stream.fileno()).st_size
+                    tar.addfile(info, stream)
+                    entries.append((name, info.size))
+            except (OSError, ValueError) as error:
+                raise SystemExit(f"tower: 不收符號連結或讀不到的檔案：{name}") from error
+    return raw.getvalue(), entries
 
 
 def reply_recipient(tower) -> str:
@@ -192,12 +229,12 @@ def reply_recipient(tower) -> str:
 
 def publish(tower, args: list[str]) -> int:
     opts = {"--dist": None, "--version": None, "--note": ""}
-    preview, pos, i = False, [], 0
+    production, pos, i = False, [], 0
     while i < len(args):
         if args[i] in opts and i + 1 < len(args):
             opts[args[i]], i = args[i + 1], i + 2
-        elif args[i] == "--preview":
-            preview, i = True, i + 1
+        elif args[i] in ("--preview", "--production"):
+            production, i = args[i] == "--production", i + 1
         else:
             pos, i = [*pos, args[i]], i + 1
     if len(pos) != 2 or not PROJECT_RE.match(pos[0]):
@@ -206,13 +243,14 @@ def publish(tower, args: list[str]) -> int:
     if code := tower.prereqs():
         return code
     project, root = pos[0], Path(pos[1]).resolve()
-    dist = Path(opts["--dist"]).resolve() if opts["--dist"] else root / "dist"
+    dist = Path(opts["--dist"]).absolute() if opts["--dist"] else root / "dist"
     if not root.is_dir() or not dist.is_dir():
         print(f"tower: 找不到 {root} 或建置目錄 {dist}（先建置）", file=sys.stderr)
         return 2
     version = opts["--version"]
     if not version and (root / "package.json").exists():
-        version = str(json.loads((root / "package.json").read_text()).get("version") or "")
+        with open_regular_beneath(root, Path("package.json")) as stream:
+            version = str(json.load(stream).get("version") or "")
     if not version or not VERSION_RE.match(version):
         print("tower: 要版本號（--version，或 package.json 的 version）", file=sys.stderr)
         return 2
@@ -222,7 +260,7 @@ def publish(tower, args: list[str]) -> int:
     if found:
         print("tower: 這些 Mini 不會收，先改掉再發：\n- " + "\n- ".join(found[:30]), file=sys.stderr)
         return 1
-    header = {"kind": "release", "project": project, "version": version, "deploy": "preview" if preview else "production",
+    header = {"kind": "release", "project": project, "version": version, "deploy": "production" if production else "preview",
               "note": opts["--note"][:2000], "host": tower.host_id(), "reply_to": reply_recipient(tower), "files": len(entries),
               "sent_at": tower.now().isoformat(timespec="seconds"), "log_sha256": hashlib.sha256(payload).hexdigest()}
     sealed = tower.seal(header, payload)

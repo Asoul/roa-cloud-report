@@ -24,7 +24,6 @@ import gzip
 import hashlib
 import json
 import os
-import re
 import secrets
 import stat
 import shutil
@@ -33,7 +32,11 @@ import sys
 import tempfile
 import time
 from datetime import datetime, timezone
+from collections.abc import Iterable, Iterator
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import tower_security as security  # noqa: E402
 
 PUBLIC_KEY = "age1q4twhsqcfmesp4m06n59vtckglqlmt458ntr6a2selw8vd4lhfjs8ts2md"
 MAGIC = b"ROA-CLOUD-INBOX 1\n"
@@ -45,9 +48,9 @@ LOG = HOME / "report.log"
 URL_FILE = HOME / "url"  # install.sh 寫入的收件匣網址
 AUTH = HOME / "auth"  # "key-file"：這個環境沒有 network secret，改帶報到的 key
 KEY_FILE = Path(os.environ.get("TOWER_HOME") or Path.home() / ".roa-tower") / "key"  # tower.py enroll 換來的（0600）
-KEY_RE = re.compile(r"\A[A-Za-z0-9_-]{16,200}\Z")
 URL = (os.environ.get("CLOUD_INBOX_URL") or (URL_FILE.read_text() if URL_FILE.exists() else "")).strip().rstrip("/")
 CHUNK = 8 * 1024 * 1024  # 一次最多送多少明文；單行比這大就自己一包
+MAX_BATCH_FILES = 1024  # 合法相對路徑最多 500 字元，header 連同雜湊與 offset 小於 Mini 的 1 MiB 上限
 MAX_LINE = 24 * 1024 * 1024  # 比這大的單行收件匣收不下，停在那個檔
 TIMEOUT = 60
 
@@ -75,46 +78,60 @@ def save_state(state: dict) -> None:
     os.replace(tmp, STATE)
 
 
-def pending(state: dict) -> list[tuple[str, int, bytes]]:
-    """(相對路徑, offset, 新增的完整行) 依檔名排序；每段不超過 CHUNK，除非單行就比 CHUNK 大。"""
-    out = []
-    for path in sorted(PROJECTS.rglob("*.jsonl")) if PROJECTS.is_dir() else []:
-        rel = path.relative_to(PROJECTS).as_posix()
-        offset = int(state["offsets"].get(rel, 0))
-        try:
-            size = path.stat().st_size
-            if size < offset:
-                log(f"skip {rel}: 檔案變短（{size} < {offset}），不再送這個檔")
-                continue
-            if size == offset:
-                continue
-            with path.open("rb") as fh:
-                fh.seek(offset)
-                data = fh.read(CHUNK)
-                end = data.rfind(b"\n")
-                if end < 0:  # 還沒寫完一行，或一行比 CHUNK 大
-                    data += fh.read(max(0, MAX_LINE - len(data)))
-                    end = data.find(b"\n")
-                    if end < 0:
-                        if len(data) >= MAX_LINE:
-                            log(f"skip {rel}: offset {offset} 的單行超過 {MAX_LINE} bytes")
-                        continue
-                out.append((rel, offset, data[: end + 1]))
-        except OSError as e:
-            log(f"skip {rel}: {type(e).__name__}: {e}")
-    return out
+def complete_lines(fh, rel: str, offset: int) -> bytes:
+    info = os.fstat(fh.fileno())
+    if not stat.S_ISREG(info.st_mode):
+        return b""
+    if info.st_size < offset:
+        log(f"skip {rel}: 檔案變短（{info.st_size} < {offset}），不再送這個檔")
+    if info.st_size <= offset:
+        return b""
+    fh.seek(offset)
+    data = fh.read(CHUNK)
+    end = data.rfind(b"\n")
+    if end < 0:
+        data += fh.read(max(0, MAX_LINE - len(data)))
+        end = data.find(b"\n")
+        if end < 0 and len(data) >= MAX_LINE:
+            log(f"skip {rel}: offset {offset} 的單行超過 {MAX_LINE} bytes")
+    return data[:end + 1]
 
 
-def batches(parts: list[tuple[str, int, bytes]]) -> list[list[tuple[str, int, bytes]]]:
-    out: list[list[tuple[str, int, bytes]]] = [[]]
-    size = 0
+def pending(state: dict) -> Iterator[tuple[str, int, bytes]]:
+    """依檔名排序，只從選取的專案目錄與實際開啟的一般檔案讀取。"""
+    if not PROJECTS.is_dir() or PROJECTS.is_symlink():
+        return
+    rootfd = os.open(PROJECTS, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for directory, dirs, names, parentfd in os.fwalk(".", dir_fd=rootfd, follow_symlinks=False):
+            dirs.sort()
+            for name in sorted(names):
+                if not name.endswith(".jsonl"):
+                    continue
+                rel = (Path(directory) / name).as_posix()
+                offset = int(state["offsets"].get(rel, 0))
+                try:
+                    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parentfd)
+                    with os.fdopen(fd, "rb") as fh:
+                        data = complete_lines(fh, rel, offset)
+                    if data:
+                        yield rel, offset, data
+                except OSError as e:
+                    log(f"skip {rel}: {type(e).__name__}: {e}")
+    finally:
+        os.close(rootfd)
+
+
+def batches(parts: Iterable[tuple[str, int, bytes]]) -> Iterator[list[tuple[str, int, bytes]]]:
+    group, size = [], 0
     for part in parts:
-        if out[-1] and size + len(part[2]) > CHUNK:
-            out.append([])
-            size = 0
-        out[-1].append(part)
+        if group and (len(group) >= MAX_BATCH_FILES or size + len(part[2]) > CHUNK):
+            yield group
+            group, size = [], 0
+        group.append(part)
         size += len(part[2])
-    return [b for b in out if b]
+    if group:
+        yield group
 
 
 def bundle(host: str, parts: list[tuple[str, int, bytes]]) -> bytes:
@@ -127,25 +144,12 @@ def bundle(host: str, parts: list[tuple[str, int, bytes]]) -> bytes:
 def enrolled_key() -> str:
     """報到換來的 key；只送到 https 且同一個 Tower，檔案要是自己的一般檔、權限 600、內容像 key。值不寫 log。"""
     try:
-        info = KEY_FILE.lstat()
-        tower_url = KEY_FILE.parent / "url"
-        same_site = not tower_url.exists() or tower_url.read_text().strip().rstrip("/") == URL.rstrip("/")
-    except OSError:
+        return security.file_key(KEY_FILE, URL)
+    except FileNotFoundError:
         return ""
-    if not URL.startswith("https://") or not same_site:
-        log(f"不用 {KEY_FILE}：收件匣網址不是 https 或和 {tower_url} 不同站")
+    except (ValueError, OSError) as e:
+        log(f"不用報到的 key：{e}")
         return ""
-    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-        log(f"不用 {KEY_FILE}：不是自己的一般檔或權限不是 600（{stat.filemode(info.st_mode)}）")
-        return ""
-    try:
-        key = KEY_FILE.read_text().strip()
-    except (OSError, UnicodeDecodeError):
-        return ""
-    if not KEY_RE.match(key):
-        log(f"不用 {KEY_FILE}：內容不像 key")
-        return ""
-    return key
 
 
 def upload(ciphertext: bytes, key: str) -> tuple[int, str, str]:
@@ -153,10 +157,10 @@ def upload(ciphertext: bytes, key: str) -> tuple[int, str, str]:
     with tempfile.NamedTemporaryFile(dir=HOME, suffix=".age") as fh:
         fh.write(ciphertext)
         fh.flush()
-        config = [f'url = "{URL.rstrip("/")}/v1/upload/{TYPE}"', f'data-binary = "@{fh.name}"', 'header = "Content-Type: application/octet-stream"']
+        config = [f'url = "{security.https_origin(URL)}/v1/upload/{TYPE}"', f'data-binary = "@{fh.name}"', 'header = "Content-Type: application/octet-stream"']
         if key:
             config.append(f'header = "X-Inbox-Key: {key}"')
-        done = subprocess.run(["curl", "-sS", "--max-time", str(TIMEOUT), "-w", "\n%{http_code}", "-K", "-"],
+        done = subprocess.run(["curl", "-q", "--proto", "=https", "-sS", "--max-time", str(TIMEOUT), "-w", "\n%{http_code}", "-K", "-"],
                               input="\n".join(config) + "\n", capture_output=True, text=True, timeout=TIMEOUT + 10)
     body, _, code = done.stdout.rpartition("\n")
     status = int(code) if code.isdigit() and not done.returncode else 0
@@ -167,7 +171,7 @@ def post(ciphertext: bytes) -> str:
     """POST 密文，回傳收件匣給的 id；失敗丟 RuntimeError。帶哪把 key 見檔頭；換了就記進 AUTH。"""
     key = os.environ.get("CLOUD_INBOX_KEY", "")
     if key:
-        tries = [key]
+        tries = [security.static_key(key, URL)]
     else:
         use_file = AUTH.exists() and AUTH.read_text().strip() == "key-file"
         tries = ["file", ""] if use_file else ["", "file"]
@@ -209,27 +213,28 @@ def send() -> int:
                     return 0
                 time.sleep(1)
         state = load_state()
-        sent, groups = 0, batches(pending(state))
-        while groups:
-            group = groups.pop(0)
-            plain = bundle(state["host"], group)
-            done = subprocess.run(["age", "-r", PUBLIC_KEY], input=plain, capture_output=True, timeout=TIMEOUT)
-            if done.returncode:
-                log(f"age 加密失敗：{done.stderr.decode(errors='replace')[:200]}")
-                return 1
-            try:
-                blob = post(done.stdout)
-            except (RuntimeError, OSError, ValueError, KeyError, subprocess.TimeoutExpired) as e:
-                log(str(e))
+        sent = 0
+        while True:
+            before = sent
+            for group in batches(pending(state)):
+                plain = bundle(state["host"], group)
+                done = subprocess.run(["age", "-r", PUBLIC_KEY], input=plain, capture_output=True, timeout=TIMEOUT)
+                if done.returncode:
+                    log(f"age 加密失敗：{done.stderr.decode(errors='replace')[:200]}")
+                    return 1
+                try:
+                    blob = post(done.stdout)
+                except (RuntimeError, OSError, ValueError, KeyError, subprocess.TimeoutExpired) as e:
+                    log(str(e))
+                    save_state(state)
+                    return 1
+                for rel, offset, data in group:
+                    state["offsets"][rel] = offset + len(data)
                 save_state(state)
-                return 1
-            for rel, offset, data in group:
-                state["offsets"][rel] = offset + len(data)
-            save_state(state)
-            sent += sum(len(d) for _, _, d in group)
-            log(f"sent {blob} files={len(group)} bytes={sum(len(d) for _, _, d in group)}")
-            if not groups:  # 比 CHUNK 大的檔這輪只送了一段，接著送
-                groups = batches(pending(state))
+                sent += sum(len(d) for _, _, d in group)
+                log(f"sent {blob} files={len(group)} bytes={sum(len(d) for _, _, d in group)}")
+            if before == sent:
+                break
         if not sent:
             save_state(state)
         return 0

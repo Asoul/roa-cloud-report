@@ -212,13 +212,13 @@ def _sysctl(name: str) -> str:
         return ""
 
 
-def disposable_mac() -> bool:
-    """一次性雲端 Mac：在 VM 裡（kern.hv_vmm_present 是 1；實體 Mac 是 0），而且 ROA_DISPOSABLE_VM=1 或是 Grok 的映像。"""
-    if sys.platform != "darwin" or _sysctl("kern.hv_vmm_present") != "1":
-        return False
-    if os.environ.get("ROA_DISPOSABLE_VM") == "1":
-        return True
-    return pwd.getpwuid(os.geteuid()).pw_name == GROK_MAC[0] and socket.gethostname().startswith(GROK_MAC[1])
+def disposable_mac() -> bool | None:
+    """有一次性訊號的 Mac 才查 VM 狀態，無法確認時回傳 None。"""
+    if sys.platform == "darwin" and (
+            os.environ.get("ROA_DISPOSABLE_VM") == "1"
+            or (pwd.getpwuid(os.geteuid()).pw_name == GROK_MAC[0] and socket.gethostname().startswith(GROK_MAC[1]))):
+        return {"0": False, "1": True}.get(_sysctl("kern.hv_vmm_present"))
+    return False
 
 
 def configured_job_user() -> str:
@@ -404,8 +404,8 @@ def keep_shield(user, beat) -> None:
 def stop_job_group(user, pgid: int) -> None:
     # runner 無權直接送 SIGKILL 給另一個 UID，sudo 也不能轉送 SIGKILL。只停這張任務新建程序群組裡的任務帳號程序。
     args = ["/usr/bin/pkill", "-KILL", "-g", str(pgid), "-u", str(user.pw_uid), ".*"]
-    cmd, env = native_command(user, args, {}, cwd=user.pw_dir)
     with suppress(OSError, subprocess.SubprocessError):
+        cmd, env = native_command(user, args, {}, cwd=user.pw_dir)
         subprocess.run(cmd, env=env, capture_output=True, timeout=SHIELD_SECONDS)
 
 
@@ -434,8 +434,13 @@ def ci_workspace(user, work: Path, beat, refused: type[Exception]):
 def native_command(user, argv: list[str], extra: dict, *, cwd: str | None = None) -> tuple[list[str], dict]:
     if user is None:
         raise OSError("原生模擬器工作需要獨立的 TOWER_JOB_USER")
+    disposable = disposable_mac()
+    if disposable is None:
+        raise OSError("無法確認一次性 Mac 的 VM 狀態")
+    # 一次性 Mac 先切到任務帳號的 bootstrap，離開 runner 的 Aqua session。
+    prefix = ["/usr/bin/sudo", "-n", "/bin/launchctl", "asuser", str(user.pw_uid)] if disposable else []
     env = {"PATH": SYSTEM_PATH, "LANG": "C", **extra, "HOME": user.pw_dir, "USER": user.pw_name, "LOGNAME": user.pw_name}
-    return (["/usr/bin/sudo", "-n", "-H", "-u", user.pw_name, "--", "/usr/bin/env", "-i", *(["-C", cwd] if cwd else []),
+    return ([*prefix, "/usr/bin/sudo", "-n", "-H", "-u", user.pw_name, "--", "/usr/bin/env", "-i", *(["-C", cwd] if cwd else []),
              *(f"{k}={v}" for k, v in env.items()), *argv], {"PATH": "/usr/bin:/bin"})
 
 

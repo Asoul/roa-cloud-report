@@ -63,13 +63,13 @@
   - `node` 最多一份，只從 `nodejs.org` 下載，不准轉址。請依 runner 架構選官方包，例如 x86-64 用 `linux-x64.tar.gz`。包裡只能有一個頂層資料夾，須在包內的 bin 資料夾有 node 執行檔，解開後改名為 `node`。
   - `~/.roa-tower/tools/<清單雜湊>` 保留最近用過的 3 份工具目錄，命中就免下載。換清單時，先到 `~/.roa-tower/tools/files/<sha256>` 找下載檔，重驗 SHA-256 後沿用。準備工具成功或失敗都會從最久沒用的下載檔開始刪，直到下載快取不超過 3 GiB。當次的工具目錄唯讀掛到沙盒 `/opt/roa-tools`。有 Python、Go、Node 時，`/opt/roa-tools/<python|go|node>/bin` 依序排在任務自訂或預設 `PATH` 最前面。
   - `deb` 只收 `archive.ubuntu.com` 和 `security.ubuntu.com`。即使沿用快取，也會重驗 deb 雜湊並查系統版本。缺少或版本不同才用 `dpkg -i` 裝進主機（需 root 或 `sudo -n` 權限），沙盒唯讀取用 `/usr`。
-- 要跑原生 Xcode 或模擬器的 macOS runner，將 `TOWER_JOB_USER` 設為專用的非管理員帳號。該帳號要有 Xcode 與 CoreSimulator，並准 runner 用 `sudo -n -u <該帳號>` 執行程式。該帳號不能提權，也不能讀 runner 的家目錄、key 和 proxy 的授權。設定後，所有 `test`、`build`（含快照的 git 指令、模擬器的建立、執行、刪除與讀取結果）都用這個帳號執行，沿用它的 HOME，不套 sandbox-exec，可連網。`task-exec` 仍用沙盒。沒有任務帳號時，`tower.py` 在下載快照前就拒收模擬器任務。由 `sim-run` 派出的 CI 測試遭拒後會回原位照原路徑跑。
-- 一次性雲端 Mac 沒設 `TOWER_JOB_USER` 時，`install.sh`（`tower.py job-user`）和 loop 啟動時會嘗試建立並驗證任務帳號。一次性雲端 Mac 指在 VM 裡（`kern.hv_vmm_present` 是 1），而且設了 `ROA_DISPOSABLE_VM=1` 或是 Grok 的映像（runner 帳號 `lume`、主機名稱 `Grok-Build` 開頭）。
-  - 建一個不能登入、不在 `admin` 群組的 `roatowerjob`，再用 `/etc/sudoers.d/roa-tower-job` 只准 runner 切到這個帳號。runner 的家目錄與 `~/.roa-tower` 會改成 0700。
-  - runner 先用 `sudo` 切換到 `roatowerjob`，再由 `env -C` 進入該帳號的家目錄（0700）執行驗證。確認它讀不到 runner 的家目錄與 `~/.roa-tower`、不能提權、能跑 `xcodebuild`，且 CoreSimulator 有可用的 iOS runtime。
+- macOS 原生任務使用可執行 Xcode 與 CoreSimulator 的專用非管理員帳號，可用 `TOWER_JOB_USER` 指定。該帳號不能提權，也不能讀 runner 的家目錄、key 和 proxy 的授權。設定後，所有 `test`、`build`（含快照的 git 指令、模擬器的建立、執行、刪除與讀取結果）都用這個帳號執行，沿用它的 HOME，不套 sandbox-exec，可連網。`task-exec` 仍用沙盒。沒有任務帳號時，`tower.py` 在下載快照前就拒收模擬器任務。由 `sim-run` 派出的 CI 測試遭拒後會回原位照原路徑跑。
+- 設了 `ROA_DISPOSABLE_VM=1` 或使用 Grok 映像（runner 帳號 `lume`、主機名稱以 `Grok-Build` 開頭）的 Mac，若 `kern.hv_vmm_present` 為 1 就是一次性雲端 Mac，查不到時不啟動原生指令。為避免任務透過 runner 的 Aqua 工作階段截圖或傳送 Apple Events，這些 VM 的 runner 先用 `sudo -n /bin/launchctl asuser <任務 UID>` 以 root 切到任務帳號的 user domain，再用 `sudo -n -H -u <任務帳號>` 降權。手動指定帳號也一樣，切換失敗不退回原工作階段。
+- 一次性雲端 Mac 沒設 `TOWER_JOB_USER` 時，`install.sh`（`tower.py job-user`）和 loop 啟動時會嘗試建立並驗證不能登入、不在 `admin` 群組的 `roatowerjob`。`/etc/sudoers.d/roa-tower-job` 只授權 runner 切到這個帳號。runner 的家目錄與 `~/.roa-tower` 會改成 0700。
+  - 驗證時同樣先切換工作階段並降權，再由 `env -C` 進入 `roatowerjob` 的家目錄（0700）。確認它讀不到 runner 的家目錄與 `~/.roa-tower`、不能提權、能跑 `xcodebuild`，且 CoreSimulator 有可用的 iOS runtime。
   - runner 在自己持有的 `/private/var/roa-tower-native`（0711）下解開快照。驗證通過後，Tower 在任務帳號的 Git 全域設定（預設 `~/.gitconfig`）寫入 `safe.directory=/private/var/roa-tower-native/*`，取代試跑用的 `/private/tmp/*`。即使 roa-checks 濾掉 `GIT_CONFIG_*`，Git 仍能讀取 runner 的快照。
   - 全部通過才寫入 `~/.roa-tower/job-user`（0600，不跟符號連結）。設定失敗時會記錄原因，並嘗試移除 `job-user` 和本次安裝的 `/etc/sudoers.d/roa-tower-job`。
   - 在 Grok 上，任務帳號仍能用 `ps` 看到 runner 的 `exec-daemon` 指令列裡的 token。用 `sandbox-exec` 包住整張任務會讓 SwiftPM、Swift macro 和 roa-checks 的內層沙盒無法啟動，因此 Tower 用 pf（anchor `com.apple/roa-tower-job`）限制本機連線。
   - 每張原生 `test`、`build` 下載快照前，Tower 擋住任務帳號從本機連其他帳號（含 runner 和 root）正在監聽的 TCP port，保留 DNS 的 53 和只有任務帳號在用的 port。Tower 以任務帳號分別試連 IPv4 和 IPv6，兩邊都要連不到受保護的 port、連得到對照 port，否則拒收，任務回 Mini。
   - 從下載快照到讀完結果，Tower 每 5 秒重查並更新規則。其他帳號新開的 port 在下次更新前可能仍可連線。pf 停用、查詢或更新失敗時，Tower 停止任務、不交成果。
-  - 實體 Mac 一律不建帳號、不改 sudo、不動 pf，也不讀 `job-user`。設了 `TOWER_JOB_USER` 的機器照指定的帳號跑，也不動 pf。
+- 實體 Mac 一律不建帳號、不改 sudo、不動 pf，也不讀 `job-user`。指定 `TOWER_JOB_USER` 時，實體 Mac 的 runner 只須能用 `sudo -n -H -u <任務帳號>` 執行指令，無須 root。手動指定帳號的機器都不動 pf。

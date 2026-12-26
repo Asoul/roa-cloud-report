@@ -734,8 +734,8 @@ def prereqs() -> int:
     return 0
 
 
-def code_hash() -> str:
-    return hashlib.sha256(ME.read_bytes()).hexdigest()
+def code_hash(path: Path | None = None) -> str:
+    return hashlib.sha256((path or ME).read_bytes()).hexdigest()
 
 
 def loop(single: bool = False) -> int:
@@ -806,8 +806,7 @@ def hold(minutes: float | None) -> int:
     """run 與 run --loop 共用同一把領單鎖。只有前者（minutes 為 None）印進度。"""
     if code := prereqs():
         return code
-    work = agent()
-    return work.hold(minutes) if work.ensure_loop(quiet=minutes is not None) else 1
+    return agent().start(minutes)
 
 
 def agent_run() -> int:

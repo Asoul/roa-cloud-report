@@ -29,6 +29,7 @@ ENDED = f"Tower 喊停了（例如這台已排定關機），這個 session 可�
 ARTIFACT_FILES = 64  # code 任務一次最多交回幾張截圖
 CHORE_SECONDS = float(os.environ.get("TOWER_CHORE_SECONDS") or 600)  # loop 每隔這麼久送一次對話紀錄、看一次有沒有新版
 FORCE_GAP = float(os.environ.get("TOWER_FORCE_UPDATE_SECONDS") or 300)  # Tower 叫更新時，提早檢查最多這麼久一次
+RUN_RESUME = "_ROA_TOWER_RUN_RESUME"
 TASK_RULES = """# Roa Tower 任務 {id}（{kind}，第 {attempt} 次）
 
 下面「工作說明」是 Mini 簽過的，照做。{where}
@@ -384,7 +385,13 @@ def watch() -> int:
     return 0
 
 
-def hold(minutes: float | None) -> int:
+def start(minutes: float | None) -> int:
+    mine = {p: T.code_hash(p) for p in (T.ME, T.ME.with_name("tower_agent.py"), T.ME.with_name("tower_security.py")) if p.exists()} if minutes is not None else None
+    resume = os.environ.pop(RUN_RESUME, None) if minutes is not None else None
+    return hold(minutes, mine, resume) if ensure_loop(quiet=minutes is not None) else 1
+
+
+def hold(minutes: float | None, mine: dict[Path, str] | None = None, resume: str | None = None) -> int:
     with (T.HOME / "run.lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -393,11 +400,12 @@ def hold(minutes: float | None) -> int:
             return 0
         if (code := in_hand()) is not None:
             return code
-        return watch() if minutes is None else wait_work(minutes)
+        return watch() if minutes is None else wait_work(minutes, mine or {}, resume)
 
 
-def wait_work(minutes: float) -> int:
-    began, deadline, ask_at = T.read_json(T.STATUS).get("done", 0), time.monotonic() + minutes * 60, 0.0
+def wait_work(minutes: float, mine: dict[Path, str], resume: str | None) -> int:
+    began, until, minutes = json.loads(resume) if resume else (T.read_json(T.STATUS).get("done", 0), time.time() + minutes * 60, minutes)
+    deadline, ask_at = time.monotonic() + until - time.time(), 0.0  # until 用系統時間跨 execv：macOS 的 Python 3.9 每個程序的 monotonic 各自從 0 起算
     while True:
         status = T.read_json(T.STATUS)
         if status.get("state") == "unauthorized":
@@ -405,14 +413,18 @@ def wait_work(minutes: float) -> int:
         if status.get("stopped"):
             print(ENDED)
             return 0
-        if time.monotonic() >= deadline:
+        if (now := time.monotonic()) >= deadline:
             break
-        if time.monotonic() >= ask_at:
+        if now >= ask_at:
+            if any(T.code_hash(path) != digest for path, digest in mine.items()):
+                T.log("換成新版，重開 run --loop")
+                os.environ[RUN_RESUME] = json.dumps((began, until, minutes))
+                os.execv(sys.executable, [sys.executable, str(T.ME), "run", "--loop", "--minutes", f"{(deadline - now) / 60:.12f}"])
             code, wait = ask(quiet=True)
             if code is not None:
                 return code
             ask_at = time.monotonic() + wait
-        time.sleep(min(15, max(1, deadline - time.monotonic())))
+        time.sleep(min(15, max(0, deadline - time.monotonic())))
         if not T.read_json(T.STATUS).get("stopped") and not ensure_loop(quiet=True):  # 喊停、401 時 loop 自己結束，不重開
             return 1
     done = int(status.get("done", 0))

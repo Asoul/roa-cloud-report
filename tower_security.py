@@ -195,6 +195,7 @@ def checked_job_user(name: str):
 # 一次性雲端 Mac（Grok 的 macOS VM）自己建的任務帳號。實體機（Mini、MBP）不在 VM 裡，一律不建、不碰 sudo。
 JOB_USER_NAME = "roatowerjob"
 JOB_SUDOERS = "/etc/sudoers.d/roa-tower-job"
+JOB_WORK_ROOT = Path("/private/var/roa-tower-native")
 GROK_MAC = ("lume", "Grok-Build")  # Grok 雲端 Mac 映像的 runner 帳號與主機名稱開頭
 
 
@@ -300,6 +301,7 @@ def _create_job_user(log):
         raise ValueError("任務帳號家目錄不符")
     os.chmod(runner.pw_dir, 0o700)  # 任務帳號在 staff 群組：runner 家目錄（key、proxy 授權）不給群組讀
     _root("/usr/bin/install", "-d", "-m", "0700", "-o", name, "-g", "staff", home)
+    _root("/usr/bin/install", "-d", "-m", "0711", "-o", runner.pw_name, "-g", "staff", str(JOB_WORK_ROOT))
     with tempfile.TemporaryDirectory() as tmp:
         rule = Path(tmp) / "roa-tower-job"
         rule.write_text(f"{runner.pw_name} ALL=({name}) NOPASSWD: ALL\n")
@@ -325,6 +327,11 @@ def _verify_job_user(user) -> None:
     runtimes = (json.loads(listed.stdout or "{}").get("runtimes") or []) if listed.returncode == 0 else []
     if not any(r.get("isAvailable") and str(r.get("platform") or r.get("name") or "").startswith("iOS") for r in runtimes):
         raise OSError(f"任務帳號的 CoreSimulator 沒有可用的 iOS runtime（結束碼 {listed.returncode}）")
+    # 快照屬於 runner，而 roa-checks 等工具會濾掉 GIT_CONFIG_*，所以信任值寫進任務帳號的 Git 全域設定。
+    # 將試跑時信任的 /private/tmp/* 換成專用目錄，並合併重複的信任值。
+    git = ["/usr/bin/git", "config", "--global", "--replace-all", "safe.directory", f"{JOB_WORK_ROOT}/*"]
+    if run([*git, rf"^(/private/tmp|{JOB_WORK_ROOT})/\*$"], timeout=60).returncode:
+        raise OSError("任務帳號的 git safe.directory 設不起來")
 
 
 def native_command(user, argv: list[str], extra: dict) -> tuple[list[str], dict]:
@@ -335,9 +342,13 @@ def native_command(user, argv: list[str], extra: dict) -> tuple[list[str], dict]
              *(f"{k}={v}" for k, v in env.items()), *argv], {"PATH": "/usr/bin:/bin"})
 
 
+def _native_root() -> Path:
+    return Path("/private/tmp") if os.environ.get("TOWER_JOB_USER") else JOB_WORK_ROOT
+
+
 def native_workspace(user) -> Path:
     """Only src is shared. Keep the broker's archive, inputs and output handles private."""
-    work = Path(tempfile.mkdtemp(prefix="roa-tower-native-", dir="/private/tmp"))
+    work = Path(tempfile.mkdtemp(prefix="roa-tower-native-", dir=_native_root()))
     src = work / "src"
     src.mkdir(mode=0o700)
     acl = ("allow read,write,append,execute,delete_child,readattr,writeattr,readextattr,writeextattr,"
@@ -353,7 +364,7 @@ def native_workspace(user) -> Path:
 
 
 def is_native_workspace(work: Path) -> bool:
-    return work.parent == Path("/private/tmp") and work.name.startswith("roa-tower-native-")
+    return work.parent == _native_root() and work.name.startswith("roa-tower-native-")
 
 
 TOOLS_MOUNT = "/opt/roa-tools"  # body.tools 在沙盒裡的位置（唯讀）；python 的 bin 排在 PATH 最前面

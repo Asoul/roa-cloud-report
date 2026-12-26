@@ -14,11 +14,11 @@ TOWER="$HOME/.roa-tower"
 
 # 下載的檔要和這裡的 SHA-256 一樣才裝（scripts/pin.py 寫）。這個檔自己的 SHA-256 在 Mini 給的那句話裡，先核對再執行
 PINS='
-release.py a93bfc04a7b56f170c0074e58f02e4c4e949f38f3db287568076467c5b2638d1
+release.py 60add8380b508c71d2e33629c450d5fa3df1bd149c198b991bc3c06d8346b585
 report.py 3fa4fa90d2c88b4e555b04f70354988acaeb6858528f818337c1322a0001b5cb
 tower.py 97c6f4c377d36593664c6efd9133e0d7800cce31a584b99f3df38b04dee7d201
 tower_agent.py bee59660fd3e311f6df404ae1aa156f065f3569c69645200762a659a291faed8
-tower_security.py 19448c53e846c2fe3baff924037d4a4071d546a3343f9b1f7d79261aa0c0b259
+tower_security.py 1b7393b02581c95a6e372cc1e9f0b730154dc3b84bd9e01cc69af8451de80192
 '
 
 sha256() {

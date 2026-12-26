@@ -19,7 +19,7 @@ python3 -c 'import hashlib,sys; h=hashlib.sha256(open(sys.argv[1],"rb").read()).
 sh ~/roa-install.sh {{TOWER_URL}}
 ```
 
-裝 `age`、OpenSSL，Linux 另裝 bubblewrap（缺才裝），把 `tower.py`、`tower_security.py` 放到 `~/.roa-tower/`（只用來報到），`report.py`、`tower_security.py` 放到 `~/.claude/cloud-inbox/`，並在 `~/.claude/settings.json` 加 `Stop`、`SessionEnd` hook：每輪結束在背景送一次新增的部分。最後一行是「裝好了」才繼續；連不到網址代表網路白名單沒有 Tower 的網域，跟人說一聲就停。
+安裝程式會補裝 `age`、OpenSSL 和 Linux 上的 bubblewrap，把 `tower.py`、`tower_agent.py`、`tower_security.py`、`release.py` 放到 `~/.roa-tower/`。一次性雲端 Mac 沒設 `TOWER_JOB_USER` 時，即使只回報，也會執行 `tower.py job-user`，嘗試建立任務帳號並設定該帳號的 Git 信任目錄。有 Claude Code 時，會把 `report.py`、`tower_security.py` 放到 `~/.claude/cloud-inbox/`，並在 `~/.claude/settings.json` 加 `Stop`、`SessionEnd` hook，每輪結束在背景送一次新增的部分。最後一行是「裝好了」才繼續。連不到網址時，跟人說一聲就停，可能是網路白名單沒有 Tower 的網域。
 
 ## 2. 報到（一次）
 

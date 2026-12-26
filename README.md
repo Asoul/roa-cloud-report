@@ -65,5 +65,6 @@
 - 一次性雲端 Mac 不用手動設。`install.sh`（`tower.py job-user`）和 loop 啟動時會自動建好任務帳號。一次性雲端 Mac 指在 VM 裡（`kern.hv_vmm_present` 是 1），而且設了 `ROA_DISPOSABLE_VM=1` 或是 Grok 的映像（runner 帳號 `lume`、主機名稱 `Grok-Build` 開頭）。
   - 建一個不能登入、不在 `admin` 群組的 `roatowerjob`，再用 `/etc/sudoers.d/roa-tower-job` 只准 runner 切到這個帳號。runner 的家目錄與 `~/.roa-tower` 會改成 0700。
   - 接著用該帳號驗證：切得過去、讀不到 runner 的家目錄與 `~/.roa-tower`、不能提權、`xcodebuild` 能跑，CoreSimulator 有可用的 iOS runtime。
-  - 全部通過才寫入 `~/.roa-tower/job-user`（0600，不跟符號連結）。任何一步失敗會清掉 `job-user` 與 `/etc/sudoers.d/roa-tower-job`、只寫 log，模擬器任務交回 Mini。
+  - runner 在自己持有的 `/private/var/roa-tower-native`（0711）下解開快照。驗證通過後，Tower 在任務帳號的 Git 全域設定（預設 `~/.gitconfig`）寫入 `safe.directory=/private/var/roa-tower-native/*`，取代試跑用的 `/private/tmp/*`。即使 roa-checks 濾掉 `GIT_CONFIG_*`，Git 仍能讀取 runner 的快照。
+  - 全部通過才寫入 `~/.roa-tower/job-user`（0600，不跟符號連結）。設定失敗時會嘗試移除 `job-user` 和本次安裝的 `/etc/sudoers.d/roa-tower-job`，只寫 log，模擬器任務交回 Mini。
   - 實體 Mac 不在 VM 裡，一律不建帳號、不改 sudo，也不讀 `job-user`。設了 `TOWER_JOB_USER` 的機器則照它設定的帳號跑。

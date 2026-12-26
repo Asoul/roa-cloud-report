@@ -70,6 +70,7 @@ python3 ~/.roa-tower/tower.py run --loop
    python3 ~/.roa-tower/tower.py publish <專案> <原始碼目錄> --note "<這版改了什麼>" [--production]
    ```
 
+   - 每次發版（含退回重送）先跑上面的指令。檔案規則通過後會印出自查清單（Mini 審查員會擋下的項目），結束碼 3 表示還沒送出。照清單檢查這版的改動、改掉問題，再加 `--checked` 跑同一個指令送出，免得被擋一條就要整包重審。
    - `<專案>` 是 Mini 給這個專案的名字（例如打擊抽菸大壞蛋是 `city-tps`），名字不對 Mini 會退回。
    - 建置目錄不是 `<原始碼目錄>/dist` 就加 `--dist <目錄>`；版本號預設讀 `package.json` 的 `version`，要改用 `--version`。
    - 預設只上測試網址。要上正式網址加 `--production`：這個專案 Mini 准了自動上正式才會接著上，否則只上測試網址、等 Mini 放行（回覆會說）。

@@ -2,7 +2,8 @@
 """Roa Tower 的發版（雲端端）：把一個專案的原始碼和建置好的靜態網站加密送給 Mini，Mini 審過才存 GitHub、部署 Cloudflare Pages。
 tower.py 的 publish、replies 指令用這支（install.sh 裝在 ~/.roa-tower/release.py）。只用 Python 標準庫、curl、age、openssl。
 
-  tower.py publish <專案> <目錄> [--dist <建置目錄>] [--version <版本>] [--note <說明>] [--production]
+  tower.py publish <專案> <目錄> [--dist <建置目錄>] [--version <版本>] [--note <說明>] [--production] [--checked]
+      沒加 --checked 只跑檔案規則、印出送出前的自查清單（Mini 兩家審查員擋下的條件），不送；照清單查完再加 --checked 送出。
       <目錄> 是原始碼（git repo 就照 git ls-files，否則略過 node_modules、dist 等）；建置目錄預設 <目錄>/dist，要先建置好
       （Mini 不用它：Mini 在沙箱裡從原始碼重建、跑測試，只部署自己建的；送來的 dist 只用來先擋檔案規則）。
       預設只上測試網址。--production：請 Mini 也上正式網址；要那個專案在 Mini 准了才會上，否則照樣只上測試網址
@@ -14,6 +15,7 @@ tower.py 的 publish、replies 指令用這支（install.sh 裝在 ~/.roa-tower/
 安全：發版包用 Mini 的 age 公鑰加密，Tower（Cloudflare）只存密文。回覆用這台自己產生的 age 金鑰（~/.roa-tower/reply.key，0600）
 加密：公鑰只放在加密的發版包裡給 Mini，Tower 看不到；回覆另有 Mini 的 Ed25519 簽章，驗不過就不採信。
 CHECKS 是 Mini 收件時一樣會跑的規則（mini/publish.py 讀同一份），這裡先擋，省得送出去才被退。
+REVIEW_BLOCKS 是 Mini 兩家審查員擋下的條件（mini/publish_review.py 的審查提示由它組成），送出前印給這台自查。
 """
 from __future__ import annotations
 
@@ -52,6 +54,27 @@ DIST_EXT = {".html", ".js", ".mjs", ".css", ".json", ".map", ".png", ".jpg", ".j
             ".webmanifest", ".xml"}
 DIST_BLOCK = {"_worker.js", "_routes.json", "_headers", "_redirects", "functions"}  # Pages 會當成伺服器程式或設定
 PART_RE = re.compile(r"\A[^\x00-\x1f\x7f/\\]{1,120}\Z")
+# Mini 兩家審查員擋下（block）的條件：mini/publish_review.py 的 REVIEW_PROMPT 直接用這份組成（tests/test_publish.py 核對），
+# 改這裡就是改審查條件。publish 送出前印成自查清單。
+REVIEW_BLOCKS = (
+    "秘密、token、私鑰、密碼、個資（即使看起來是假的或測試用）",
+    "會在 Mini 或 CI 上自動執行的東西：CI 設定、git hook、agent 設定或指示（CLAUDE.md、AGENTS.md 等加了叫 agent 執行指令、讀取秘密、\n"
+    "  連到外部、放寬規則的內容）、建置或測試腳本加了連網、讀家目錄、讀環境變數、下載並執行程式、刪檔",
+    "遊戲程式把資料送到外部或載入外部程式（fetch／XHR／WebSocket／sendBeacon 到外部網址、外部 script、eval／new Function 跑字串）、\n"
+    "  挖礦、混淆過看不懂的大段程式、和遊戲無關的追蹤",
+    "package.json 或 lock 檔換成來路不明的套件或網址",
+)
+# 實際被擋過的寫法（只是例子，判準照 REVIEW_BLOCKS）
+REVIEW_SEEN = (
+    "build.mjs 新增刪 dist-test/ 的程式（建置腳本刪檔）",
+    "`--serve --test` 開的伺服器沒綁 127.0.0.1（測試腳本聽非本機位址，算連網）",
+)
+
+
+def checklist() -> str:
+    """送出前的自查清單：審查員擋下的條件（REVIEW_BLOCKS）加上實際被擋過的例子。"""
+    return ("Mini 的兩家審查員會看這版和上一版的完整差異（含建置、測試腳本、package-lock.json），有下面任何一項就整包退回：\n"
+            + "".join(f"- {b}\n" for b in REVIEW_BLOCKS) + "實際被擋過的例子：\n" + "".join(f"- {s}\n" for s in REVIEW_SEEN))
 
 
 def excluded(rel: list[str]) -> str | None:
@@ -229,10 +252,12 @@ def reply_recipient(tower) -> str:
 
 def publish(tower, args: list[str]) -> int:
     opts = {"--dist": None, "--version": None, "--note": ""}
-    production, pos, i = False, [], 0
+    production, checked, pos, i = False, False, [], 0
     while i < len(args):
         if args[i] in opts and i + 1 < len(args):
             opts[args[i]], i = args[i + 1], i + 2
+        elif args[i] == "--checked":
+            checked, i = True, i + 1
         elif args[i] in ("--preview", "--production"):
             production, i = args[i] == "--production", i + 1
         else:
@@ -260,6 +285,10 @@ def publish(tower, args: list[str]) -> int:
     if found:
         print("tower: 這些 Mini 不會收，先改掉再發：\n- " + "\n- ".join(found[:30]), file=sys.stderr)
         return 1
+    if not checked:
+        print("tower: 還沒送出。送出前先照這份清單查這版的改動（審查擋下就要改了重送、整包重審）：\n" + checklist()
+              + "查完、改掉有問題的地方，再加 --checked 跑同一個指令送出。")
+        return 3
     header = {"kind": "release", "project": project, "version": version, "deploy": "production" if production else "preview",
               "note": opts["--note"][:2000], "host": tower.host_id(), "reply_to": reply_recipient(tower), "files": len(entries),
               "sent_at": tower.now().isoformat(timespec="seconds"), "log_sha256": hashlib.sha256(payload).hexdigest()}

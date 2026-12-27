@@ -1,6 +1,7 @@
 """Credential, export, and job boundaries shared by the installed Tower clients."""
 from __future__ import annotations
 
+import fcntl
 import grp
 import hashlib
 import io
@@ -17,13 +18,14 @@ import shutil
 import tarfile
 import tempfile
 import threading
+import time
 import sys
 from concurrent.futures import ThreadPoolExecutor
 import zipfile
 from urllib.parse import urlsplit
 
 ORIGIN = re.compile(r"https://(?:[a-z0-9.-]+|\[[0-9a-f:]+\])(?::[0-9]{1,5})?/?", re.I | re.ASCII)
-UPDATE_FILES = ("tower_security.py", "tower_agent.py", "tower.py", "release.py", "report.py")  # 簽章與更新共用，先換相依檔
+UPDATE_FILES = ("tower_security.py", "tower_desktop.py", "tower_agent.py", "tower.py", "release.py", "report.py")  # 簽章與更新共用，先換相依檔
 
 
 @contextmanager
@@ -208,11 +210,38 @@ def checked_job_user(name: str):
     return user
 
 
+def desktop_modules(runner: Path) -> bool:
+    return all(runner.with_name(name).is_file() for name in ("tower_agent.py", "tower_desktop.py"))
+
+
+def can_open_desktop(runner: Path) -> bool:
+    """claim 的 client.desktop：和開桌面前核對的一樣，桌面模組在、一次性雲端 Mac、任務帳號是自建的。
+    我們加的，不是 Asoul 說的：舊 runner 會略過 body.desktop、沒開桌面就跑完交件，所以 Worker 只把桌面票租給回報 true 的 runner。"""
+    try:
+        return bool(desktop_modules(runner) and not os.environ.get("TOWER_JOB_USER") and native_user())
+    except (OSError, ValueError, KeyError):
+        return False
+
+
 # 一次性雲端 Mac（Grok 的 macOS VM）自己建的任務帳號。實體機（Mini、MBP）不在 VM 裡，一律不建、不碰 sudo。
 JOB_USER_NAME = "roatowerjob"
 JOB_SUDOERS = "/etc/sudoers.d/roa-tower-job"
 JOB_WORK_ROOT = Path("/private/var/roa-tower-native")
+DESKTOP_ACTIVE, DESKTOP_LOCK = JOB_WORK_ROOT / "desktop-active", JOB_WORK_ROOT / "desktop.lock"
 GROK_MAC = ("lume", "Grok-Build")  # Grok 雲端 Mac 映像的 runner 帳號與主機名稱開頭
+
+
+def desktop_lock(stack: ExitStack, refused: type[Exception], check, *, shared: bool = False):
+    try:
+        lock = stack.enter_context(os.fdopen(os.open(DESKTOP_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600), "r+b"))
+        while True:
+            check()
+            with suppress(BlockingIOError):
+                fcntl.flock(lock, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
+                return lock
+            time.sleep(1)
+    except OSError as e:
+        raise refused(f"開不了桌面的鎖：{e}"[:300]) from e
 
 
 def _tower_home() -> Path:
@@ -245,9 +274,7 @@ def configured_job_user() -> str:
 
 
 def ensure_job_user(log=print) -> str | None:
-    """一次性 Mac 才做（install.sh、loop 啟動時叫，可重跑）：建不能登入的非管理員帳號 JOB_USER_NAME、sudoers 只准這個
-    runner 切過去、runner 家目錄收成 0700，再用那個帳號驗 Xcode 與 CoreSimulator；全過才寫 <TOWER_HOME>/job-user。
-    回傳帳號名；設了 TOWER_JOB_USER、不是一次性 Mac 或沒做成回 None（沒做成時模擬器任務照舊交回 Mini）。不丟例外。"""
+    """在一次性 Mac 備妥非管理員帳號與限權 sudoers，驗過 Xcode 與 CoreSimulator 才寫 job-user 並回傳帳號名。"""
     if os.environ.get("TOWER_JOB_USER") or not disposable_mac():
         return None
     home = _tower_home()
@@ -311,7 +338,7 @@ def _create_job_user(log):
         for key, value in (("UniqueID", str(uid)), ("PrimaryGroupID", "20"), ("UserShell", "/bin/zsh"),
                            ("NFSHomeDirectory", home), ("RealName", "Roa Tower job"), ("Password", "*"), ("IsHidden", "1")):
             _root("/usr/bin/dscl", ".", "-create", record, key, value)
-        log(f"建了任務帳號 {name}（uid {uid}，非管理員、不能登入）")
+        log(f"建了任務帳號 {name}（uid {uid}，非管理員，新建時沒有可用密碼）")
     user = checked_job_user(name)
     if user.pw_dir != home or Path(home).is_symlink():
         raise ValueError("任務帳號家目錄不符")
@@ -355,9 +382,15 @@ PF_ANCHOR = "com.apple/roa-tower-job"  # /etc/pf.conf 本來就有 anchor "com.a
 SHIELD_SECONDS = 5
 
 
-def _guarded_ports(user) -> set[int]:
-    """任務帳號以外（runner、root…）的程序正在聽的 TCP port。用 root 列：runner 自己看不到別人的。"""
-    rows = _root("/usr/sbin/lsof", "-w", "-nP", "-iTCP", "-sTCP:LISTEN", f"-u^{user.pw_uid}", "-Fn", timeout=SHIELD_SECONDS)
+def _guarded_ports(user=None) -> set[int]:
+    """用 root 列出各帳號正在監聽的 TCP port。指定任務帳號時排除該 UID。"""
+    exclude = (f"-u^{user.pw_uid}",) if user is not None else ()
+    try:
+        rows = _root("/usr/sbin/lsof", "-w", "-nP", "-iTCP", "-sTCP:LISTEN", *exclude, "-Fn", timeout=SHIELD_SECONDS)
+    except subprocess.CalledProcessError as e:
+        if e.returncode != 1 or e.stdout or e.stderr:  # 沒人在聽時 lsof 回 1、什麼都不印。有輸出或別的結束碼是查詢失敗
+            raise
+        rows = ""
     return {int(p) for p in re.findall(r"^n.*:(\d+)$", rows, re.M)} - {53}  # 保留本機 DNS
 
 
@@ -603,6 +636,13 @@ def _verify_tool(path: Path, expected: str) -> None:
         raise OSError(f"工具雜湊不合：{path.name}")
 
 
+def _unzip(pack: zipfile.ZipFile, info: zipfile.ZipInfo, target: Path, executable, mode: str = "xb") -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with pack.open(info) as src, target.open(mode) as out:
+        shutil.copyfileobj(src, out)
+    target.chmod(0o755 if executable else 0o644)
+
+
 def _unpack_wheel(path: Path, site: Path) -> None:
     """wheel 是 zip：照 wheel 格式解到 site-packages（.data 只收 purelib、platlib），不執行任何套件的程式。"""
     with zipfile.ZipFile(path) as wheel:
@@ -619,10 +659,7 @@ def _unpack_wheel(path: Path, site: Path) -> None:
                 continue
             if target.resolve() != target:
                 raise OSError(f"wheel 有不安全的路徑：{path.name}")
-            target.parent.mkdir(parents=True, exist_ok=True)
-            with wheel.open(info) as src, target.open("wb") as out:
-                shutil.copyfileobj(src, out)
-            target.chmod(0o755 if (info.external_attr >> 16) & 0o111 else 0o644)
+            _unzip(wheel, info, target, (info.external_attr >> 16) & 0o111, "wb")
 
 
 GO_TOOLCHAIN = re.compile(r"golang\.org/toolchain@v0\.0\.1-go[0-9a-z.]+\.linux-amd64/", re.ASCII)
@@ -643,11 +680,7 @@ def _unpack_go(path: Path, tree: Path) -> None:
                 raise OSError("go 工具包有不安全的路徑")
             if info.is_dir() or not parts:
                 continue
-            target = tree.joinpath("go", *parts)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            with pack.open(info) as src, target.open("xb") as out:
-                shutil.copyfileobj(src, out)
-            target.chmod(0o755 if parts[0] == "bin" or parts[:2] == ("pkg", "tool") else 0o644)
+            _unzip(pack, info, tree.joinpath("go", *parts), parts[0] == "bin" or parts[:2] == ("pkg", "tool"))
 
 
 def _unpack_runtime(path: Path, tree: Path, kind: str) -> None:
@@ -720,11 +753,7 @@ def _unpack_chromium(path: Path, tree: Path, revision: str) -> None:
                 raise OSError("chromium 工具包有不安全的路徑")
             if info.is_dir():
                 continue
-            target = home.joinpath(*parts)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            with pack.open(info) as src, target.open("xb") as out:
-                shutil.copyfileobj(src, out)
-            target.chmod(0o755 if mode & 0o111 else 0o644)
+            _unzip(pack, info, home.joinpath(*parts), mode & 0o111)
     (home / "INSTALLATION_COMPLETE").touch()  # Playwright 認這個檔才當裝好了
     (root / "fonts.conf").write_text(FONTS_CONF)
 
@@ -776,7 +805,6 @@ def prepare_tools(tower_home: Path, tools) -> Path:
     ordered = sorted(items, key=lambda i: ORDER.index(i["kind"]))
     debs = [(f"{index}.deb", item["sha256"]) for index, item in enumerate(ordered) if item["kind"] == "deb"]
     with (root / ".lock").open("a") as lock:
-        import fcntl
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:
             if dest.is_symlink():

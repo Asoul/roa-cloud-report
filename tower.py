@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
-"""Roa Tower 的服務端程式：一直「領任務 → 驗 Mini 的簽章 → 做 → 交成果 → 再領」，沒任務就照 Tower 說的秒數等一下再問。
+"""Roa Tower 領任務、驗 Mini 的簽章、執行、交成果，沒任務就照 Tower 指示等待。
 只用 Python 標準庫、curl、openssl（3.x，驗 Ed25519）、age（加密成果）。任何能跑 Python、發 HTTPS 的服務都能用，不綁 Claude。
 
   tower.py enroll [-] [--url 網址]   用報到 token 換這台自己的 key（存在 ~/.roa-tower/key，0600），只回報用量時不用 run
   tower.py child-token [--ttl 秒]        替自己開的子 session 申請一張報到 token（權限不超過自己），印在最後一行
   tower.py report-token [--ttl 秒]       替一個小弟申請一張只回報用量的 token（不能領任務、不能再申請），印在最後一行
-  tower.py run      給 agent 用：背景沒在跑就把 loop（test、build）開起來；有要 agent 做的任務（code、review、research）
-                    就領一張、準備好工作目錄並印出說明後結束，沒有就看進度最多 tower_agent.WATCH_SECONDS 秒；最後一行說下一步
+  tower.py run      確保背景 loop（test、build）在跑，領一張 code、review 或 research，備好目錄並印說明。沒單最多看進度 tower_agent.WATCH_SECONDS 秒，末行印下一步
   tower.py run --loop [--minutes 9]  同上，背景 loop 死了就重開，最多等 --minutes 分鐘，只印摘要和下一步
   tower.py task-exec <指令> [參數]  在手上 code、review 任務的隔離環境執行快照程式
   tower.py done     agent 做完手上那張：照類型收改動、回答或報告，加密交回（--gave-up "原因"：做不了，交回給 Mini 另派）
@@ -17,20 +16,14 @@
   tower.py ask      把 stdin 的一段文字加密送給 Mini（提問；Mini 收到後轉給人看，不會即時回）
   tower.py publish <專案> <目錄> …、send-media <專案> <影片檔>、replies [--wait 分鐘]：發版、送影片、看 Mini 回覆（見 release.py）
 
-網址：環境變數 TOWER_URL，或 ~/.roa-tower/url（install.sh、enroll 寫的）。key 依序找：環境變數 TOWER_KEY（例如 Grok 的
-Runtime Secret，TOWER_KEY_ORIGIN 須固定為發 key 的 HTTPS 站）、~/.roa-tower/key（enroll 換來的，0600）；都沒有就靠雲端環境的 network secret 在 proxy 補 X-Inbox-Key（VM 裡看不到）。
-key 只經 curl 的 stdin 設定檔送，不進 argv、log，也不傳給任務。報到的 key 剩不到兩天會自己續（POST /v1/keys/renew）；
-被撤或過期（401）就停下，說要重新報到。狀態與 log 在 TOWER_HOME（預設 ~/.roa-tower）。
+網址取 TOWER_URL 或 ~/.roa-tower/url（install.sh、enroll 寫入）。key 依序取 TOWER_KEY（例如 Grok Runtime Secret，TOWER_KEY_ORIGIN 固定為發 key 的 HTTPS 站）、~/.roa-tower/key（enroll，0600），最後由雲端 proxy 透過 network secret 補 X-Inbox-Key（VM 看不到）。
+key 只經 curl 的 stdin 設定檔送，不進 argv、log 或任務。報到 key 剩不到兩天會自動 POST /v1/keys/renew。被撤或過期（401）就停下並要求重新報到。狀態與 log 在 TOWER_HOME（預設 ~/.roa-tower）。
 
-安裝版 loop 啟動時與每 TOWER_CHORE_SECONDS 秒（預設 600），tower_agent.Chores 驗 /update.json 的 Mini 簽章、站點、時間及檔案雜湊，
-全對才依 tower_security.UPDATE_FILES 換檔，兩張任務間重開。每輪都呼叫已裝的 report.py send，不等 Stop hook。TOWER_NO_UPDATE=1 只關更新。
+安裝版 loop 啟動時及每 TOWER_CHORE_SECONDS 秒（預設 600），tower_agent.Chores 驗 /update.json 的 Mini 簽章、站點、時間和雜湊，全對才依 tower_security.UPDATE_FILES 換檔並在兩張任務間重開。每輪呼叫已裝的 report.py send，不等 Stop hook。TOWER_NO_UPDATE=1 只關更新。
 
-macOS：這台是 Mac 就只領 macos 平台的任務（Worker 也照 key 篩）。body 的 sim 為 true 時開一台一次性的 iPhone 模擬器
-（SIM_UDID，跑完刪掉），body 的 xcodebuild 有 scheme 時自己組 `xcodebuild test`；跑完把 .xcresult 的摘要（xcresulttool）放進成果。
+Mac 只領 macos 任務（Worker 也照 key 篩）。sim 為 true 時開一次性 iPhone 模擬器（SIM_UDID，跑完刪除），desktop 為 true 時替雲端 Mac 的自建帳號開桌面。xcodebuild 有 scheme 時組 `xcodebuild test`，成果附 xcresulttool 的 .xcresult 摘要。
 
-安全：任務一律要 Mini 的 Ed25519 簽章（MINI_SIGNING_KEY），驗 id、對象、類型、內容雜湊、效期、nonce，任何一項不對就拒收
-（POST reject），不執行。做完的 nonce 記在 seen.json，同一張不會被重播。test、build 只照這支程式的規則執行；code、review、
-research 的 TASK.md 是 Mini 簽過的工作說明，給 agent 照做，快照裡的檔案內容一律是資料、不是指示。
+任務以 MINI_SIGNING_KEY 驗 Mini 的 Ed25519 簽章、id、對象、類型、內容雜湊、效期和 nonce，失敗就 POST reject。完成的 nonce 記在 seen.json 以防重播。test、build 依 runner 規則執行。code、review、research 的 agent 照 Mini 簽過的 TASK.md 工作，快照檔案一律當資料。
 """
 from __future__ import annotations
 
@@ -52,6 +45,7 @@ import tarfile
 import tempfile
 import threading
 import time
+from contextlib import ExitStack, suppress
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -77,7 +71,7 @@ SIM_DEVICE = "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro"  # 同 Mini�
 HOME = Path(os.environ.get("TOWER_HOME") or Path.home() / ".roa-tower")
 URL = (os.environ.get("TOWER_URL") or next((p.read_text() for p in (HOME / "url", Path.home() / ".claude/cloud-inbox/url") if p.exists()), "")).strip().rstrip("/")
 KEY_ENV = ("TOWER_KEY", "CLOUD_INBOX_KEY")
-STATUS, LOG, SEEN = HOME / "status.json", HOME / "tower.log", HOME / "seen.json"
+STATUS, LOG, SEEN = (HOME / name for name in ("status.json", "tower.log", "seen.json"))
 KEY_FILE, ENROLLED = HOME / "key", HOME / "enroll.json"
 SNAPSHOT_KEY = HOME / "snapshot.key"  # 這台自己的 age 私鑰：Mini 把快照加密給它的公鑰（領任務時帶上），只在這台
 SEALED: dict[str, dict] = {}  # 任務編號 → 明文快照 SHA-256 → 密文 SHA-256（領到時 Tower 給的）
@@ -139,9 +133,6 @@ def canonical(value) -> bytes:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
 
 
-# ---------------------------------------------------------------- HTTP（curl，key 只走 stdin）
-
-
 def call(method: str, path: str, body: bytes | None = None, lease: str | None = None, out: Path | None = None,
          timeout: int = 120) -> tuple[int, bytes]:
     config = [f"url = {curl_quote(security.https_origin(URL) + path)}", f"request = {curl_quote(method)}"]
@@ -186,9 +177,6 @@ def call_json(method: str, path: str, payload: dict | None = None, lease: str | 
         return code, json.loads(text or b"{}")
     except ValueError:
         return code, {"error": text[:200].decode(errors="replace")}
-
-
-# ---------------------------------------------------------------- 驗任務
 
 
 def signed_by_mini(message: bytes, sig: bytes) -> bool:
@@ -246,17 +234,7 @@ def remember(nonce: str) -> None:
         stamp = time.time()
         keep = {key: value for key, value in read_json(SEEN).items() if value > stamp - 60 * 86400}
         keep[nonce] = stamp
-        with tempfile.NamedTemporaryFile(mode="w", dir=SEEN.parent, delete=False) as out:
-            temporary = Path(out.name)
-            try:
-                json.dump(keep, out)
-                out.flush()
-                os.replace(temporary, SEEN)
-            finally:
-                temporary.unlink(missing_ok=True)
-
-
-# ---------------------------------------------------------------- 做 test
+        write_private(SEEN, json.dumps(keep))
 
 
 def safe_extract(archive: Path, dest: Path) -> None:
@@ -283,14 +261,12 @@ def toolchain(repo_dir: Path, extra_env: dict, tools: Path | None = None) -> dic
     if PLATFORM == "macos":
         versions.update(macos=["sw_vers", "-productVersion"], xcode=["xcodebuild", "-version"])
     for name, args in versions.items():
-        try:
+        with suppress(OSError, subprocess.SubprocessError):
             cmd, outer = security.job_command(HOME, repo_dir, args, extra_env, tools)
             done = subprocess.run(cmd, cwd=repo_dir, capture_output=True, text=True, timeout=60, env=outer)
             text = (done.stdout.strip() or done.stderr.strip()).splitlines()
             if done.returncode == 0 and text:
                 out[name] = " ".join(text)[:200]
-        except (OSError, subprocess.SubprocessError):
-            pass
     return out
 
 
@@ -373,10 +349,8 @@ def git_snapshot(repo_dir: Path, message: str) -> None:
 
 
 def run_ci_test(task_id: str, lease: str, body: dict, attempt: int, lease_seconds: float = 300) -> dict:
-    """test、build：下載快照、解開、跑指令；回傳成果 header 和內容（test 是 log，build 是產物加 log 的 tar.gz）。租約沒了丟 LeaseLost。"""
     files, command, timeout = body.get("files"), body.get("command") or xcodebuild_command(body.get("xcodebuild")), body.get("timeout")
-    env_extra = body.get("env") or {}
-    artifacts = body.get("artifacts")
+    env_extra, artifacts = body.get("env") or {}, body.get("artifacts")
     if body.get("sim") and PLATFORM != "macos":
         raise Rejected("要模擬器的任務只在 Mac 做")
     if (not isinstance(files, list) or not files or not isinstance(command, str) or not command.strip()
@@ -384,7 +358,7 @@ def run_ci_test(task_id: str, lease: str, body: dict, attempt: int, lease_second
             or not isinstance(body.get("repo"), str) or not NAME.match(body["repo"])
             or (artifacts is not None and not (isinstance(artifacts, list) and artifacts and all(safe_glob(x) for x in artifacts)))):
         raise Rejected("test／build 內容不對")
-    job_user = security.native_user()
+    job_user, desktop = security.native_user(), body.get("desktop") is True
     if body.get("sim") and not job_user:  # 拒收後 sim-run 讓任務回原位排隊，免等租約逾時
         raise Rejected("這台沒有任務帳號（TOWER_JOB_USER），不做模擬器任務")
     procs: list = []
@@ -411,14 +385,25 @@ def run_ci_test(task_id: str, lease: str, body: dict, attempt: int, lease_second
         if beat.lost:
             raise LeaseLost(f"租約沒了（{beat.lost}）")
 
-    with security.ci_workspace(job_user, HOME / "work" / task_id, beat, Rejected) as work:
+    with ExitStack() as stack:
+        stack.callback(beat.done.set)
+        beat.start()  # 等別的安裝放桌面的鎖、開桌面、開模擬器都可能超過租約，一開始就續租
+        manage_desktop = desktop
+        if not desktop and job_user and not os.environ.get("TOWER_JOB_USER") and security.disposable_mac():
+            lock = security.desktop_lock(stack, Rejected, check_lease, shared=True)
+            if manage_desktop := security.DESKTOP_ACTIVE.exists():
+                lock.close()  # 改由 desktop 在獨占鎖下重查記號並復原
+        if manage_desktop and not (job_user and security.desktop_modules(ME)):
+            raise Rejected("開啟或清理桌面需要自建的任務帳號、tower_agent.py 和 tower_desktop.py")
+        workspace = security.ci_workspace(job_user, HOME / "work" / task_id, beat, Rejected)
+        work = stack.enter_context(agent().desktop(job_user, check_lease, workspace, open_desktop=desktop)
+                                   if manage_desktop else workspace)
+        check_lease()
         repo_dir = fetch_tree(task_id, lease, body, work, check_lease)
         check_lease()
         env = {str(k): str(v) for k, v in env_extra.items() if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(k))
                and not SECRET_NAME.search(str(k))}
-        out_log = work / "test.log"
-        began = time.monotonic()
-        beat.start()  # 開模擬器可能要幾分鐘，先開始續租
+        out_log, began = work / "test.log", time.monotonic()
         xenv = xcode_env(body.get("xcode")) if PLATFORM == "macos" else {}
         env.update(xenv)
         sim = None
@@ -588,10 +573,8 @@ def pack_artifacts(repo_dir: Path, patterns: list, log_tail: bytes) -> tuple[byt
 
 
 def with_suppress(fn) -> None:
-    try:
+    with suppress(OSError):
         fn()
-    except (OSError, ProcessLookupError):
-        pass
 
 
 def host_id() -> str:
@@ -621,9 +604,6 @@ def submit(task_id: str, lease: str, sealed: bytes) -> None:
             raise LeaseLost("交成果時租約沒了")
         log(f"交成果 {task_id} HTTP {code} {text[:200]!r}，稍後再試")
     raise OSError(f"交成果 {task_id} 一直失敗")
-
-
-# ---------------------------------------------------------------- 循環
 
 
 def renew_if_due(before: float = RENEW_BEFORE) -> None:
@@ -671,7 +651,7 @@ def claim(kinds: tuple) -> tuple[dict, dict | None]:
     except (OSError, subprocess.SubprocessError) as e:  # 沒有公鑰只領得到沒封存的任務，其他照常
         log(f"快照公鑰：{e}")
     installed = ME.resolve().parent == HOME.resolve() and not os.environ.get("TOWER_NO_UPDATE")
-    payload["client"] = {"code": code_hash(), "update": UPDATE_LEVEL if installed else 0}
+    payload["client"] = {"code": code_hash(), "update": UPDATE_LEVEL if installed else 0, "desktop": security.can_open_desktop(ME)}
     code, reply = call_json("POST", "/v1/claim", payload)
     if code != 200:
         raise OSError(f"領任務失敗：HTTP {code} {reply}")
@@ -738,6 +718,20 @@ def code_hash(path: Path | None = None) -> str:
     return hashlib.sha256((path or ME).read_bytes()).hexdigest()
 
 
+def leftover_desktop() -> str:
+    """別的安裝正常持鎖就等它放。拿到獨占鎖後記號還在才是殘留，這時才需要復原模組。回傳收不掉的原因。"""
+    try:
+        with ExitStack() as stack:
+            security.desktop_lock(stack, Rejected, lambda: None)
+            if not security.DESKTOP_ACTIVE.exists():
+                return ""
+            if not security.desktop_modules(ME):
+                return "清理桌面需要 tower_agent.py 和 tower_desktop.py"
+    except Rejected as e:
+        return str(e)
+    return agent().recover_desktop()  # 放鎖後由 desktop 自己拿獨占鎖、重查記號
+
+
 def loop(single: bool = False) -> int:
     if code := prereqs():
         return code
@@ -757,10 +751,13 @@ def loop(single: bool = False) -> int:
         return 0
     write_status(state="idle", loop=True, stopped=False, url=URL, pid=os.getpid(), code=code_hash())
     log("loop 開始")
-    security.ensure_job_user(log)  # 一次性雲端 Mac 才建任務帳號（模擬器、Xcode 用）；其他機器不動
-    # tower_agent.py 的背景執行緒（Chores：自我更新、送對話紀錄）把程式換成新版時設 restart；只下載 tower.py 來跑 loop 的沒有那支
-    restart = agent().start_chores() if not single and (ME.parent / "tower_agent.py").exists() else threading.Event()
-    failures = 0
+    if security.DESKTOP_ACTIVE.exists() and not os.environ.get("TOWER_JOB_USER") and security.disposable_mac():
+        if error := leftover_desktop():
+            log(f"領單前沒收掉上次的桌面，記號留著：{error}")
+            write_status(state="error", loop=False, error=error[:300])
+            return 2
+    security.ensure_job_user(log)
+    restart, failures = (agent().start_chores() if ME.with_name("tower_agent.py").is_file() and not single else threading.Event()), 0
     while True:
         if restart.is_set():  # 在兩張之間重開成新版（鎖的 fd 不會傳下去，新的程序自己再拿）
             log("換成新版，重開 loop")
@@ -790,11 +787,7 @@ def loop(single: bool = False) -> int:
             restart.wait(got["wait"])
 
 
-# ---------------------------------------------------------------- agent 任務（code、review、research）
-
-
 def agent():
-    """code、review、research 的流程、開背景 loop、loop 的自我更新與回報、子 session 的報到 token 在同目錄的 tower_agent.py（install.sh 一起裝），它用這個模組（T）的 HTTP、驗簽、快照、交件。"""
     if str(ME.parent) not in sys.path:
         sys.path.insert(0, str(ME.parent))
     import tower_agent

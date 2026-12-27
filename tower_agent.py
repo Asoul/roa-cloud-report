@@ -18,7 +18,7 @@ import threading
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, ContextManager, overload
 
 T: Any = None  # 載入這支的 tower.py 模組（tower.py 的 agent() 設）
 AGENT_MAX_SECONDS = 4 * 3600  # agent 任務最多續租這麼久，session 斷了也會放掉，讓別人接
@@ -500,7 +500,7 @@ def child_token(args: list[str], report: bool = False) -> int:
 
 def self_update() -> list[str]:
     """GET /update.json：Mini 部署時用簽任務的同一把 Ed25519 簽的各檔 SHA-256。驗簽、對象是這個 Tower、簽發時間不倒退，
-    再逐檔下載、比 SHA-256，全部對才換（原子取代）。這台沒裝的檔（例如 --no-report 沒有 report.py）不裝。
+    再逐檔下載、比 SHA-256，全部對才換（原子取代）。已知檔缺少時只補裝 tower_security.py 和 tower_desktop.py。
     清單裡這版不認得的檔名（新版多的模組）：簽章與雜湊一樣要對，裝在 tower.py 旁、最先裝（新版程式要 import）。回傳換了哪些檔。"""
     update = signed_update()
     if update is None:
@@ -517,7 +517,7 @@ def self_update() -> list[str]:
     try:
         for dest in targets:
             name = dest.name
-            if name not in files or (not dest.exists() and name != "tower_security.py" and name in known):
+            if name not in files or (not dest.exists() and name in known and name not in ("tower_security.py", "tower_desktop.py")):
                 continue
             if dest.exists() and hashlib.sha256(dest.read_bytes()).hexdigest() == files[name]:
                 continue
@@ -605,6 +605,18 @@ def start_chores() -> threading.Event:
     if installed():
         chores.start()
     return chores.restart
+
+
+def recover_desktop() -> str:
+    if not T.ME.with_name("tower_desktop.py").is_file():
+        return "缺少 tower_desktop.py"
+    try:
+        user = T.security.checked_job_user(T.security.JOB_USER_NAME)
+        with desktop(user, open_desktop=False):
+            T.log("領單前收掉了上次沒收完的桌面")
+    except (T.Rejected, ImportError, OSError, subprocess.SubprocessError, ValueError, KeyError) as e:
+        return str(e) or type(e).__name__
+    return ""
 
 
 def ensure_loop(quiet: bool = False) -> bool:
@@ -745,3 +757,17 @@ def settle(hurry: threading.Event) -> None:
     end = time.monotonic() + SETTLE_SECONDS
     while not hurry.wait(5) and time.monotonic() < end and os.getloadavg()[0] > (os.cpu_count() or 1):
         pass
+
+
+@overload
+def desktop(user, check, workspace: ContextManager[Path], /, *, open_desktop: bool = True) -> ContextManager[Path]: ...
+
+
+@overload
+def desktop(user, *, open_desktop: bool = True) -> ContextManager[None]: ...
+
+
+def desktop(user, *args, open_desktop: bool = True) -> ContextManager[Path | None]:
+    import tower_desktop
+    tower_desktop.T = T
+    return tower_desktop.desktop(user, *args, open_desktop=open_desktop)

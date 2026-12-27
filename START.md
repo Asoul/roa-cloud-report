@@ -12,15 +12,15 @@ python3 -c 'import hashlib,sys; h=hashlib.sha256(open(sys.argv[1],"rb").read()).
 sh ~/roa-install.sh {{TOWER_URL}}
 ```
 
-install.sh 只裝 SHA-256 和它裡面釘的一樣的 `tower.py`、`tower_agent.py`、`tower_security.py`、`release.py`、`report.py`，對不上的不裝。
+install.sh 只裝 SHA-256 和它裡面釘的一樣的 `tower.py`、`tower_agent.py`、`tower_desktop.py`、`tower_security.py`、`release.py`、`report.py`，對不上的不裝。
 
-裝 `age`、OpenSSL 3，Linux 另裝 bubblewrap（Linux 用 apt，Mac 用 Homebrew，缺才裝），把 `tower.py`、`tower_agent.py`、`tower_security.py`、`release.py` 放到 `~/.roa-tower/`；這台有 Claude Code 時，另外裝一個回報用量的 hook（先讀下面那段再決定）。不想裝 hook，把上面的最後一行換成：
+裝 `age`、OpenSSL 3，Linux 另裝 bubblewrap（Linux 用 apt，Mac 用 Homebrew，缺才裝），把 `tower.py`、`tower_agent.py`、`tower_desktop.py`、`tower_security.py`、`release.py` 放到 `~/.roa-tower/`；這台有 Claude Code 時，另外裝一個回報用量的 hook（先讀下面那段再決定）。不想裝 hook，把上面的最後一行換成：
 
 ```sh
 sh ~/roa-install.sh {{TOWER_URL}} --no-report
 ```
 
-最後一行是「裝好了」才繼續；連不到網址代表這個環境的網路白名單沒有 Tower 的網域，跟人說一聲就停。
+最後一行是「裝好了」才繼續。連不到網址時，跟人說一聲就停，可能是網路白名單沒有 Tower 的網域。
 
 ### install.sh 會裝的 hook（可以不裝）
 
@@ -32,7 +32,7 @@ sh ~/roa-install.sh {{TOWER_URL}} --no-report
 - 怎麼驗證：請求先不帶 key（靠這個環境的 network secret 在 proxy 補上）；回 401（沒設 network secret）且 `~/.roa-tower/key` 是自己的一般檔、權限 600、私用 `key-binding.json` 的來源及雜湊對應這把 key 與目的站時，才把那把報到 key 經 curl stdin 放進 `X-Inbox-Key` header 驗證（不寫進 log 或上傳內容），記在 `~/.claude/cloud-inbox/auth`。Claude 帳號的 `*` 和只回報的 `report` 都能寫 `transcript`，其他來源回 403，不影響工作。
 - 不裝的話：Tower 照樣能領工作、交成果、提問，只是這台的 token 用量和空轉次數不會計入統計。
 - 自己判斷：`{{TOWER_URL}}/install.sh`、`{{TOWER_URL}}/report.py` 可以先讀。這台的對話裡有不該離開這台的東西，或你的規則不准上傳對話紀錄，就用 `--no-report`。已經裝了想拿掉：刪掉 `~/.claude/settings.json` 裡指令含 `cloud-inbox/report.py` 的那兩個 hook，再刪掉 `~/.claude/cloud-inbox/report.py`（loop 只在這個檔在時才送）。
-- 自動更新：`~/.roa-tower/tower.py` 的背景 loop 每 10 分鐘讀 `{{TOWER_URL}}/update.json`（Cmini 部署時用簽任務的同一把 Ed25519 簽的各檔 SHA-256），簽章、對象、時間都對、下載的檔雜湊也對，才換掉 `tower_security.py`、`tower_agent.py`、`tower.py` 和已裝的 `report.py`、`release.py`（有裝回報就一起換那邊的 `tower_security.py`）；清單裡新版多的 `.py` 檔也一樣驗過才裝在 `tower.py` 旁。不要自動更新就在環境設 `TOWER_NO_UPDATE=1`。
+- 自動更新：`tower.py` 和 `tower_agent.py` 都在 `TOWER_HOME`（預設 `~/.roa-tower/`）時，`tower.py loop` 才會自動更新。背景執行緒啟動時先檢查一次，之後預設每 10 分鐘再讀 `{{TOWER_URL}}/update.json`（Cmini 部署時用簽任務的同一把 Ed25519 簽的各檔 SHA-256）。簽章、對象、時間和下載檔的雜湊都對，才換掉 `tower_security.py`、`tower_desktop.py`、`tower_agent.py`、`tower.py` 和已裝的 `report.py`、`release.py`，有裝回報就一起換那邊的 `tower_security.py`。清單裡新版多的 `.py` 檔也一樣驗過才裝在 `tower.py` 旁。已知檔案中只補裝缺少的 `tower_security.py` 和 `tower_desktop.py`，`report.py`、`release.py` 沒裝就不裝。`tower.py` 啟動時就要載入 `tower_security.py`，缺它就無法啟動。只有已在跑的 loop 能在下一次檢查補回後來不見的那份。啟動時缺 `tower_desktop.py` 可在第一次檢查補上。換檔後通常在兩張任務之間重開，單換 `tower_desktop.py` 也一樣。若一次性雲端 Mac 沒指定 `TOWER_JOB_USER`，啟動時有桌面復原記號又缺 `tower_desktop.py`，`loop` 會在啟動背景執行緒前先檢查更新，有換檔就立即重開，復原完成才領單。兩種情況下，只換 `report.py`、`release.py` 都不重開。設 `TOWER_NO_UPDATE=1` 可關閉自動更新（任何非空值都會關閉），不影響運作中 loop 的定時回報。
 
 ## 2. 報到（一次）
 
@@ -51,9 +51,9 @@ python3 ~/.roa-tower/tower.py enroll - --url {{TOWER_URL}}
 - **Claude Code** 用 Bash 的 `run_in_background`（timeout `7200000`）執行 `python3 ~/.roa-tower/tower.py run --loop --minutes 110`，隨即結束這一輪。收到完成通知再讀輸出，等候期間不用模型額度。
 - **其他 agent** 在前景執行 `python3 ~/.roa-tower/tower.py run --loop`，最多等 9 分鐘，工具 timeout 設 `600000`（10 分鐘）。
 - 如果曾用 `/loop` 或排程重跑這個指令，先取消，也不要再設。每次排程叫醒 agent 都會用掉模型額度。
-- 這個指令在背景開一個循環跑 `test`、`build`（領任務 → 驗 Cmini 的簽章 → 跑 → 加密交回 → 再領，沒工作就睡），同時會領 `code`、`review`、`research` 任務。等滿時間沒有要你做的任務時，結束前會印出摘要和下一步。
+- 這個指令在背景開一個循環跑 `test`、`build`（領任務 → 驗 Cmini 的簽章 → 跑 → 加密交回 → 再領，沒工作就睡），同時會領 `code`、`review`、`research` 任務。等滿時間沒有要你做的任務時，結束前會印出摘要和下一步。換版後有兩種重開。`run` 啟動時、`run --loop` 啟動時和等待期間，會拿背景循環啟動時記下的 `tower.py` SHA-256 比對磁碟上那份，不同就收掉舊循環再開新版。背景循環手上有任務時先不收。`TOWER_NO_UPDATE` 非空或 `tower.py` 不在 `TOWER_HOME` 時略過這項比對。從 2.10.1 起，`run --loop` 另在每次領 `code`、`review`、`research` 前比對自己啟動時記下的 `tower.py`、`tower_agent.py`、`tower_security.py`，有變就重開自己接著等，不看 `TOWER_NO_UPDATE`。截止時間不變，摘要算入重開前完成的 `test`、`build`。
 - 它說「手上有一張 code／review／research 任務」時：讀它給的 `TASK.md`（Cmini 簽過的工作說明）照做，快照程式與測試用 `python3 ~/.roa-tower/tower.py task-exec <指令> [參數]` 執行。改動改在它給的工作目錄、回答寫進 `answer.json`（照 `schema.json`）或報告寫進它指定的 `report.md`，做完執行 `python3 ~/.roa-tower/tower.py done`（做不了就 `done --gave-up "原因"`），再照 `done` 的最後一行做。
-- 照輸出最後一行做，不用說話、總結或問人。說「可以結束」或 key 被撤、過期時就停下，後兩種情況需用新的報到 token。工具逾時後，背景的 `test`、`build` 循環仍可繼續。若沒收到停機指示，也沒有指令正在等工作，再重跑同一指令。
+- 照輸出最後一行做，不用說話、總結或問人。說「可以結束」、「背景 loop 已停單」或 key 被撤、過期時就停下，不要重跑。key 被撤或過期需用新的報到 token。工具逾時後，背景的 `test`、`build` 循環仍可繼續。若沒收到上述停下的指示，也沒有指令正在等工作，再重跑同一指令。
 
 ## 4. 發版（有人說「發版」時）
 

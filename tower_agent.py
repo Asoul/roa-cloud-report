@@ -16,6 +16,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import suppress
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -500,7 +501,7 @@ def child_token(args: list[str], report: bool = False) -> int:
 
 def self_update() -> list[str]:
     """GET /update.json：Mini 部署時用簽任務的同一把 Ed25519 簽的各檔 SHA-256。驗簽、對象是這個 Tower、簽發時間不倒退，
-    再逐檔下載、比 SHA-256，全部對才換（原子取代）。這台沒裝的檔（例如 --no-report 沒有 report.py）不裝。
+    再逐檔下載、比 SHA-256，全部對才換（原子取代）。已知檔缺少時只補裝 tower_security.py 和 tower_desktop.py。
     清單裡這版不認得的檔名（新版多的模組）：簽章與雜湊一樣要對，裝在 tower.py 旁、最先裝（新版程式要 import）。回傳換了哪些檔。"""
     update = signed_update()
     if update is None:
@@ -517,7 +518,7 @@ def self_update() -> list[str]:
     try:
         for dest in targets:
             name = dest.name
-            if name not in files or (not dest.exists() and name != "tower_security.py" and name in known):
+            if name not in files or (not dest.exists() and name in known and name not in ("tower_security.py", "tower_desktop.py")):
                 continue
             if dest.exists() and hashlib.sha256(dest.read_bytes()).hexdigest() == files[name]:
                 continue
@@ -745,3 +746,9 @@ def settle(hurry: threading.Event) -> None:
     end = time.monotonic() + SETTLE_SECONDS
     while not hurry.wait(5) and time.monotonic() < end and os.getloadavg()[0] > (os.cpu_count() or 1):
         pass
+
+
+def desktop(user, *, open_desktop: bool = True):
+    import tower_desktop
+    tower_desktop.T = T
+    return tower_desktop.desktop(user, open_desktop=open_desktop)

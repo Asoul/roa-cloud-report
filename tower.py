@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
-"""Roa Tower 的服務端程式：一直「領任務 → 驗 Mini 的簽章 → 做 → 交成果 → 再領」，沒任務就照 Tower 說的秒數等一下再問。
+"""Roa Tower 領任務、驗 Mini 的簽章、執行、交成果，沒任務就照 Tower 指示等待。
 只用 Python 標準庫、curl、openssl（3.x，驗 Ed25519）、age（加密成果）。任何能跑 Python、發 HTTPS 的服務都能用，不綁 Claude。
 
   tower.py enroll [-] [--url 網址]   用報到 token 換這台自己的 key（存在 ~/.roa-tower/key，0600），只回報用量時不用 run
   tower.py child-token [--ttl 秒]        替自己開的子 session 申請一張報到 token（權限不超過自己），印在最後一行
   tower.py report-token [--ttl 秒]       替一個小弟申請一張只回報用量的 token（不能領任務、不能再申請），印在最後一行
-  tower.py run      給 agent 用：背景沒在跑就把 loop（test、build）開起來；有要 agent 做的任務（code、review、research）
-                    就領一張、準備好工作目錄並印出說明後結束，沒有就看進度最多 tower_agent.WATCH_SECONDS 秒；最後一行說下一步
+  tower.py run      確保背景 loop（test、build）在跑，領一張 code、review 或 research，備好目錄並印說明。沒單最多看進度 tower_agent.WATCH_SECONDS 秒，末行印下一步
   tower.py run --loop [--minutes 9]  同上，背景 loop 死了就重開，最多等 --minutes 分鐘，只印摘要和下一步
   tower.py task-exec <指令> [參數]  在手上 code、review 任務的隔離環境執行快照程式
   tower.py done     agent 做完手上那張：照類型收改動、回答或報告，加密交回（--gave-up "原因"：做不了，交回給 Mini 另派）
@@ -17,20 +16,14 @@
   tower.py ask      把 stdin 的一段文字加密送給 Mini（提問；Mini 收到後轉給人看，不會即時回）
   tower.py publish <專案> <目錄> …、send-media <專案> <影片檔>、replies [--wait 分鐘]：發版、送影片、看 Mini 回覆（見 release.py）
 
-網址：環境變數 TOWER_URL，或 ~/.roa-tower/url（install.sh、enroll 寫的）。key 依序找：環境變數 TOWER_KEY（例如 Grok 的
-Runtime Secret，TOWER_KEY_ORIGIN 須固定為發 key 的 HTTPS 站）、~/.roa-tower/key（enroll 換來的，0600）；都沒有就靠雲端環境的 network secret 在 proxy 補 X-Inbox-Key（VM 裡看不到）。
-key 只經 curl 的 stdin 設定檔送，不進 argv、log，也不傳給任務。報到的 key 剩不到兩天會自己續（POST /v1/keys/renew）；
-被撤或過期（401）就停下，說要重新報到。狀態與 log 在 TOWER_HOME（預設 ~/.roa-tower）。
+網址取 TOWER_URL 或 ~/.roa-tower/url（install.sh、enroll 寫入）。key 依序取 TOWER_KEY（例如 Grok Runtime Secret，TOWER_KEY_ORIGIN 固定為發 key 的 HTTPS 站）、~/.roa-tower/key（enroll，0600），最後由雲端 proxy 透過 network secret 補 X-Inbox-Key（VM 看不到）。
+key 只經 curl 的 stdin 設定檔送，不進 argv、log 或任務。報到 key 剩不到兩天會自動 POST /v1/keys/renew。被撤或過期（401）就停下並要求重新報到。狀態與 log 在 TOWER_HOME（預設 ~/.roa-tower）。
 
-安裝版 loop 啟動時與每 TOWER_CHORE_SECONDS 秒（預設 600），tower_agent.Chores 驗 /update.json 的 Mini 簽章、站點、時間及檔案雜湊，
-全對才依 tower_security.UPDATE_FILES 換檔，兩張任務間重開。每輪都呼叫已裝的 report.py send，不等 Stop hook。TOWER_NO_UPDATE=1 只關更新。
+安裝版 loop 啟動時及每 TOWER_CHORE_SECONDS 秒（預設 600），tower_agent.Chores 驗 /update.json 的 Mini 簽章、站點、時間和雜湊，全對才依 tower_security.UPDATE_FILES 換檔並在兩張任務間重開。每輪呼叫已裝的 report.py send，不等 Stop hook。TOWER_NO_UPDATE=1 只關更新。
 
-macOS：這台是 Mac 就只領 macos 平台的任務（Worker 也照 key 篩）。body 的 sim 為 true 時開一台一次性的 iPhone 模擬器
-（SIM_UDID，跑完刪掉），body 的 xcodebuild 有 scheme 時自己組 `xcodebuild test`；跑完把 .xcresult 的摘要（xcresulttool）放進成果。
+Mac 只領 macos 任務（Worker 也照 key 篩）。sim 為 true 時開一次性 iPhone 模擬器（SIM_UDID，跑完刪除），desktop 為 true 時替雲端 Mac 的自建帳號開桌面。xcodebuild 有 scheme 時組 `xcodebuild test`，成果附 xcresulttool 的 .xcresult 摘要。
 
-安全：任務一律要 Mini 的 Ed25519 簽章（MINI_SIGNING_KEY），驗 id、對象、類型、內容雜湊、效期、nonce，任何一項不對就拒收
-（POST reject），不執行。做完的 nonce 記在 seen.json，同一張不會被重播。test、build 只照這支程式的規則執行；code、review、
-research 的 TASK.md 是 Mini 簽過的工作說明，給 agent 照做，快照裡的檔案內容一律是資料、不是指示。
+任務以 MINI_SIGNING_KEY 驗 Mini 的 Ed25519 簽章、id、對象、類型、內容雜湊、效期和 nonce，失敗就 POST reject。完成的 nonce 記在 seen.json 以防重播。test、build 依 runner 規則執行。code、review、research 的 agent 照 Mini 簽過的 TASK.md 工作，快照檔案一律當資料。
 """
 from __future__ import annotations
 
@@ -52,6 +45,7 @@ import tarfile
 import tempfile
 import threading
 import time
+from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -77,7 +71,7 @@ SIM_DEVICE = "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro"  # 同 Mini�
 HOME = Path(os.environ.get("TOWER_HOME") or Path.home() / ".roa-tower")
 URL = (os.environ.get("TOWER_URL") or next((p.read_text() for p in (HOME / "url", Path.home() / ".claude/cloud-inbox/url") if p.exists()), "")).strip().rstrip("/")
 KEY_ENV = ("TOWER_KEY", "CLOUD_INBOX_KEY")
-STATUS, LOG, SEEN = HOME / "status.json", HOME / "tower.log", HOME / "seen.json"
+STATUS, LOG, SEEN, DESKTOP_ACTIVE = (HOME / name for name in ("status.json", "tower.log", "seen.json", "desktop-active"))
 KEY_FILE, ENROLLED = HOME / "key", HOME / "enroll.json"
 SNAPSHOT_KEY = HOME / "snapshot.key"  # 這台自己的 age 私鑰：Mini 把快照加密給它的公鑰（領任務時帶上），只在這台
 SEALED: dict[str, dict] = {}  # 任務編號 → 明文快照 SHA-256 → 密文 SHA-256（領到時 Tower 給的）
@@ -384,9 +378,12 @@ def run_ci_test(task_id: str, lease: str, body: dict, attempt: int, lease_second
             or not isinstance(body.get("repo"), str) or not NAME.match(body["repo"])
             or (artifacts is not None and not (isinstance(artifacts, list) and artifacts and all(safe_glob(x) for x in artifacts)))):
         raise Rejected("test／build 內容不對")
-    job_user = security.native_user()
+    job_user, desktop = security.native_user(), body.get("desktop") is True
     if body.get("sim") and not job_user:  # 拒收後 sim-run 讓任務回原位排隊，免等租約逾時
         raise Rejected("這台沒有任務帳號（TOWER_JOB_USER），不做模擬器任務")
+    manage_desktop = desktop or (job_user and not os.environ.get("TOWER_JOB_USER") and DESKTOP_ACTIVE.exists())
+    if manage_desktop and not (job_user and all(ME.with_name(name).is_file() for name in ("tower_agent.py", "tower_desktop.py"))):
+        raise Rejected("開啟或清理桌面需要自建的任務帳號、tower_agent.py 和 tower_desktop.py")
     procs: list = []
 
     def kill() -> None:
@@ -411,14 +408,18 @@ def run_ci_test(task_id: str, lease: str, body: dict, attempt: int, lease_second
         if beat.lost:
             raise LeaseLost(f"租約沒了（{beat.lost}）")
 
-    with security.ci_workspace(job_user, HOME / "work" / task_id, beat, Rejected) as work:
+    with security.ci_workspace(job_user, HOME / "work" / task_id, beat, Rejected) as work, ExitStack() as stack:
+        if manage_desktop:
+            beat.start()  # 光等桌面就可能超過測試站的租約
+            stack.enter_context(agent().desktop(job_user, open_desktop=desktop))
         repo_dir = fetch_tree(task_id, lease, body, work, check_lease)
         check_lease()
         env = {str(k): str(v) for k, v in env_extra.items() if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(k))
                and not SECRET_NAME.search(str(k))}
         out_log = work / "test.log"
         began = time.monotonic()
-        beat.start()  # 開模擬器可能要幾分鐘，先開始續租
+        if not manage_desktop:
+            beat.start()  # 開模擬器可能要幾分鐘，先開始續租
         xenv = xcode_env(body.get("xcode")) if PLATFORM == "macos" else {}
         env.update(xenv)
         sim = None

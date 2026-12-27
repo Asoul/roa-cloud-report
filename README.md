@@ -41,9 +41,9 @@
   sh ~/roa-install.sh <Tower 網址>
   ```
 
-  installer、`tower.py`、`tower_agent.py`、`tower_security.py`、`release.py`、`report.py` 都由 Tower 發（內容和這裡相同，部署 Tower 時打包進去），不從這個 repo 下載，所以這個 repo 被改也不會影響已設好的環境；這裡只放說明和原始碼。installer 依系統用 apt（Linux 裝 `age`、`openssl`、`bubblewrap`）或 Homebrew（Mac 裝 `age`、`openssl@3`）補裝，下載 `tower.py`、`tower_agent.py`、`tower_security.py`、`release.py` 到 `~/.roa-tower/`（SHA-256 對得上 `PINS` 才裝）；有 Claude Code 的話再把 `report.py`、`tower_security.py` 放到 `~/.claude/cloud-inbox/`、把 Stop／SessionEnd hook 寫進 `~/.claude/settings.json`（把這台的對話紀錄加密送回統計用量；網址後面加 `--no-report` 就不裝，領工作不受影響，細節見 `START.md`「install.sh 會裝的 hook」）。任何一步失敗都只印訊息、照樣結束碼 0，不會讓 session 開不起來。
+  Tower 部署時打包 installer 和程式，內容和這裡相同。安裝時都從 Tower 下載，這個 repo 的改動不影響已設好的環境。installer 用 apt（Linux 裝 `age`、`openssl`、`bubblewrap`）或 Homebrew（Mac 裝 `age`、`openssl@3`）補裝依賴。核對 `PINS` 的 SHA-256 後，將 `tower.py`、`tower_agent.py`、`tower_desktop.py`、`tower_security.py`、`release.py` 放到 `~/.roa-tower/`。有 Claude Code 時，另外把 `report.py`、`tower_security.py` 放到 `~/.claude/cloud-inbox/`，在 `~/.claude/settings.json` 加 Stop／SessionEnd hook，加密回傳對話紀錄以統計用量。網址後加 `--no-report` 可略過 hook，不影響領工作（見 `START.md`「install.sh 會裝的 hook」）。安裝失敗會印出原因，結束碼仍為 0，讓 session 能照常啟動。
 
-沒有 network secret 的服務可將 key 放在 `TOWER_KEY`、網址放在 `TOWER_URL`，並將 `TOWER_KEY_ORIGIN` 固定為發 key 的 HTTPS 站。從 Tower 下載同版的 `tower.py` 和 `tower_security.py` 到同一目錄後執行 `python3 tower.py loop`。`run`、`done`、`child-token`、`report-token` 還需要同版 `tower_agent.py`。`publish`、`send-media`、`replies` 還需要同版 `release.py`。要發版或送影片時，先移除環境變數裡的固定 key，改用 [START.md 第 4 節](START.md#4-發版有人說發版時) 的專案報到 key。
+沒有 network secret 的服務可將 key 放在 `TOWER_KEY`、網址放在 `TOWER_URL`，並將 `TOWER_KEY_ORIGIN` 固定為發 key 的 HTTPS 站。從 Tower 下載同版的 `tower.py` 和 `tower_security.py` 到同一目錄後執行 `python3 tower.py loop`。`run`、`done`、`child-token`、`report-token` 還需要同版 `tower_agent.py`。`loop` 開啟或清理桌面時，同一目錄還要有同版 `tower_agent.py` 和 `tower_desktop.py`。`publish`、`send-media`、`replies` 還需要同版 `release.py`。要發版或送影片時，先移除環境變數裡的固定 key，改用 [START.md 第 4 節](START.md#4-發版有人說發版時) 的專案報到 key。
 
 ## 協定（摘要）
 
@@ -67,11 +67,17 @@
   - `deb` 只收 `archive.ubuntu.com` 和 `security.ubuntu.com`。即使沿用快取，也會重驗 deb 雜湊並查系統版本。缺少或版本不同才用 `dpkg -i` 裝進主機（需 root 或 `sudo -n` 權限），沙盒唯讀取用 `/usr`。
 - macOS 原生任務使用可執行 Xcode 與 CoreSimulator 的專用非管理員帳號，可用 `TOWER_JOB_USER` 指定。該帳號不能提權，也不能讀 runner 的家目錄、key 和 proxy 的授權。設定後，所有 `test`、`build`（含快照的 git 指令、模擬器的建立、執行、刪除與讀取結果）都用這個帳號執行，沿用它的 HOME，不套 sandbox-exec，可連網。`task-exec` 仍用沙盒。沒有任務帳號時，`tower.py` 在下載快照前就拒收模擬器任務。由 `sim-run` 派出的 CI 測試遭拒後會回原位照原路徑跑。
 - 設了 `ROA_DISPOSABLE_VM=1` 或使用 Grok 映像（runner 帳號 `lume`、主機名稱以 `Grok-Build` 開頭）的 Mac，若 `kern.hv_vmm_present` 為 1 就是一次性雲端 Mac，查不到時不啟動原生指令。為避免任務透過 runner 的 Aqua 工作階段截圖或傳送 Apple Events，這些 VM 的 runner 先用 `sudo -n /bin/launchctl asuser <任務 UID>` 以 root 切到任務帳號的 user domain，再用 `sudo -n -H -u <任務帳號>` 降權。手動指定帳號也一樣，切換失敗不退回原工作階段。有任務帳號且已安裝 `tower_agent.py` 的 VM，持續領單的 loop 收到無任務、可等候且沒有停機或其他原因的回覆時，會在背景預備 iOS 模擬器。底片開機後最多等負載下降 120 秒，再關機並另開一台複本。任務只取用機型、iOS runtime 與 Xcode 相同的複本（`ready`，最多等 60 秒確認開機），或當場複製底片（`base`）。預備中、規格不符或取用失敗時直接新建（`new`）。任務用完會刪除使用的模擬器。預備或取用出錯後，同一個 loop 停止預備。建立底片或新機時會在開機前預寫語言、地區與輔助使用偏好，預寫失敗時仍可由任務的準備腳本補寫。成果 header 的 `sim.from` 與 `sim.seconds` 記錄來源和取得模擬器的秒數。
-- 一次性雲端 Mac 沒設 `TOWER_JOB_USER` 時，`install.sh`（`tower.py job-user`）和 loop 啟動時會嘗試建立並驗證不能登入、不在 `admin` 群組的 `roatowerjob`。`/etc/sudoers.d/roa-tower-job` 只授權 runner 切到這個帳號。runner 的家目錄與 `~/.roa-tower` 會改成 0700。
+- 一次性雲端 Mac 沒設 `TOWER_JOB_USER` 時，`install.sh`（`tower.py job-user`）和 loop 啟動時會準備 `roatowerjob`。新建時沒有可用密碼。沿用同名帳號時，帳號設定流程不檢查也不重設密碼。每次都核對 UID 與 root、runner 不同，且不屬於 `admin` 或 `wheel` 群組。桌面登入與復原時另行換密碼，見下方桌面流程。`/etc/sudoers.d/roa-tower-job` 只授權 runner 切到這個帳號。runner 的家目錄與 `~/.roa-tower` 會改成 0700。
   - 驗證時同樣先切換工作階段並降權，再由 `env -C` 進入 `roatowerjob` 的家目錄（0700）。確認它讀不到 runner 的家目錄與 `~/.roa-tower`、不能提權、能跑 `xcodebuild`，且 CoreSimulator 有可用的 iOS runtime。
   - runner 在自己持有的 `/private/var/roa-tower-native`（0711）下解開快照。驗證通過後，Tower 在任務帳號的 Git 全域設定（預設 `~/.gitconfig`）寫入 `safe.directory=/private/var/roa-tower-native/*`，取代試跑用的 `/private/tmp/*`。即使 roa-checks 濾掉 `GIT_CONFIG_*`，Git 仍能讀取 runner 的快照。
   - 全部通過才寫入 `~/.roa-tower/job-user`（0600，不跟符號連結）。設定失敗時會記錄原因，並嘗試移除 `job-user` 和本次安裝的 `/etc/sudoers.d/roa-tower-job`。
   - 在 Grok 上，任務帳號仍能用 `ps` 看到 runner 的 `exec-daemon` 指令列裡的 token。用 `sandbox-exec` 包住整張任務會讓 SwiftPM、Swift macro 和 roa-checks 的內層沙盒無法啟動，因此 Tower 用 pf（anchor `com.apple/roa-tower-job`）限制本機連線。
   - 每張原生 `test`、`build` 下載快照前，Tower 擋住任務帳號從本機連其他帳號（含 runner 和 root）正在監聽的 TCP port，保留 DNS 的 53 和只有任務帳號在用的 port。Tower 以任務帳號分別試連 IPv4 和 IPv6，兩邊都要連不到受保護的 port、連得到對照 port，否則拒收，任務回 Cmini。
   - 從下載快照到讀完結果，Tower 每 5 秒重查並更新規則。其他帳號新開的 port 在下次更新前可能仍可連線。pf 停用、查詢或更新失敗時，Tower 停止任務、不交成果。
+  - `test`、`build` 的 body 帶布林值 `desktop: true` 時，只有裝了同版 `tower_agent.py` 和 `tower_desktop.py` 的一次性雲端 Mac 能替自建帳號開桌面，供 Mac app 測試和截圖。沒有任務帳號、缺檔、使用其他機器或手動指定帳號時，Tower 在下載快照前拒收，不動螢幕共享或現有桌面。
+  - 同一台 VM 的各個安裝共用 `/private/var/roa-tower-native` 下的鎖檔 `desktop.lock` 和復原用的空檔 `desktop-active`（都是 0600，任務帳號不可寫）。不用復原的一般原生任務持有共享鎖，可並行。需要開桌面或復原的任務持有獨占鎖到任務結束。拿不到鎖就拒收，不動其他 loop 的桌面。
+  - 記號還在時，loop 啟動和下一張使用自建帳號的任務都要先復原。Tower 確認螢幕共享已關、任務帳號已登出且密碼已更換後才刪除記號。未完成就保留記號，在 `tower.log` 記下失敗步驟。啟動時未能復原就不領單，已領的任務則在下載快照前拒收。
+  - 開桌面時，Tower 先開始續租，取得獨占鎖、清理舊桌面並確認所有帳號都沒在監聽 TCP 5900，再建立記號。新 session 沿用登入當下的主控台解析度，實測的 Grok 映像主控台是 1280×800。runner 在自己的 session 用 Python 隔離模式（`-I`）啟動螢幕程序，不把目前工作目錄自動加入模組搜尋路徑。它用 `CGVirtualDisplay` 建立 1920×1080 虛擬主螢幕，讓原螢幕鏡像它。
+  - Tower 在 pf anchor `com.apple/roa-tower-sharing` 擋下從 `lo0` 以外進入 TCP 5900 的 IPv4 和 IPv6 連線。讀回規則、確認主規則會套用這個 anchor 且 pf 已啟用，才透過 stdin 設定一次性密碼、啟用螢幕共享。Tower 從本機登入任務帳號，另開獨立的 session。共用桌面會截到 runner 的畫面，登出 runner 會讓整台斷線。登入成功或失敗都換成不保存的亂數密碼。
+  - Tower 等 Dock 啟動、停用螢幕共享並確認 TCP 5900 無人監聽後，才移除這條 pf 規則並下載快照。無法確認隔離就不啟用共享。隔離、虛擬螢幕或桌面開啟失敗時會清理並拒收。任務結束後，Tower 登出任務帳號，再釋放虛擬螢幕，最多等 10 秒讓它消失，最後放開獨占鎖。
 - 實體 Mac 一律不建帳號、不改 sudo、不動 pf，也不讀 `job-user`。指定 `TOWER_JOB_USER` 時，實體 Mac 的 runner 只須能用 `sudo -n -H -u <任務帳號>` 執行指令，無須 root。手動指定帳號的機器都不動 pf。

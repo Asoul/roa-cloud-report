@@ -18,7 +18,7 @@ import threading
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, ContextManager, overload
 
 T: Any = None  # 載入這支的 tower.py 模組（tower.py 的 agent() 設）
 AGENT_MAX_SECONDS = 4 * 3600  # agent 任務最多續租這麼久，session 斷了也會放掉，讓別人接
@@ -78,9 +78,14 @@ def save_current(cur: dict | None) -> None:
     os.replace(tmp, current)
 
 
+def recovering() -> bool:
+    """桌面還開著或復原還沒有結果：和 tower.py loop 領單前看的是同一個記號（那邊沒有這支也要能跑）。run 這時不領新單、不收舊版 loop，等記號收掉或背景 loop 停單。"""
+    return bool(T.security.DESKTOP_ACTIVE.exists() and not os.environ.get("TOWER_JOB_USER") and T.security.disposable_mac())
+
+
 def claim_agent() -> dict:
     """領一張 agent 任務並準備好工作目錄：{"task": current 或 None, "stop", "wait", "did"}。"""
-    reply, task = T.claim(T.AGENT_KINDS)
+    reply, task = ({"wait": 15}, None) if recovering() else T.claim(T.AGENT_KINDS)  # 記號還在就不送領單請求，15 秒後再看
     if not task:
         return {"task": None, "stop": bool(reply.get("stop")), "wait": reply.get("wait", 60), "did": None}
     task_id, lease, nonce = task["id"], task["lease"], None
@@ -359,77 +364,69 @@ def ask(quiet: bool = False) -> tuple[int | None, float]:
     return None, max(15, min(float(got["wait"] or 60), 300))
 
 
-def watch() -> int:
-    print(f"tower: 看進度最多 {WATCH_SECONDS // 60} 分鐘（指令工具的 timeout 請設 10 分鐘；被提早切斷也沒關係，背景照做）", flush=True)
-    deadline, last, ask_at = time.monotonic() + WATCH_SECONDS, None, 0.0
-    while time.monotonic() < deadline:
-        if time.monotonic() >= ask_at:
-            code, wait = ask()
-            if code is not None:
-                return code
-            ask_at = time.monotonic() + wait
-        status = T.read_json(T.STATUS)
-        line = f"{status.get('state')}｜做完 {status.get('done', 0)} 張｜目前 {status.get('task') or '-'}｜上一張 {status.get('last') or '-'}"
-        if line != last:
-            print(f"{T.now().astimezone().strftime('%H:%M:%S')} {line}", flush=True)
-            if status.get("state") == "error":
-                print(f"（錯誤：{status.get('error')}；loop 會自己重試）", flush=True)
-            last = line
-        if status.get("state") == "unauthorized":
-            return unauthorized(status.get("error"))
-        if status.get("stopped"):
-            print(ENDED)
-            return 0
-        time.sleep(15)
-    print(f"下一步：{again()}。")
-    return 0
-
-
 def start(minutes: float | None) -> int:
-    mine = {p: T.code_hash(p) for p in (T.ME, T.ME.with_name("tower_agent.py"), T.ME.with_name("tower_security.py")) if p.exists()} if minutes is not None else None
-    resume = os.environ.pop(RUN_RESUME, None) if minutes is not None else None
-    return hold(minutes, mine, resume) if ensure_loop(quiet=minutes is not None) else 1
-
-
-def hold(minutes: float | None, mine: dict[Path, str] | None = None, resume: str | None = None) -> int:
+    T.HOME.mkdir(parents=True, exist_ok=True)
     with (T.HOME / "run.lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:  # 同時兩個會各領一張 agent 任務，後一張蓋掉前一張
             print("tower: 已經有一個 run 或 run --loop 在等工作，讓原指令繼續，這一輪可以結束。")
             return 0
+        mine = {p: T.code_hash(p) for p in (T.ME, T.ME.with_name("tower_agent.py"), T.ME.with_name("tower_security.py")) if p.exists()} if minutes is not None else {}
+        resume = os.environ.pop(RUN_RESUME, None) if minutes is not None else None
+        if not ensure_loop(quiet=minutes is not None):
+            return 1
         if (code := in_hand()) is not None:
             return code
-        return watch() if minutes is None else wait_work(minutes, mine or {}, resume)
+        return wait_work(minutes, mine, resume)
 
 
-def wait_work(minutes: float, mine: dict[Path, str], resume: str | None) -> int:
-    began, until, minutes = json.loads(resume) if resume else (T.read_json(T.STATUS).get("done", 0), time.time() + minutes * 60, minutes)
-    deadline, ask_at = time.monotonic() + until - time.time(), 0.0  # until 用系統時間跨 execv：macOS 的 Python 3.9 每個程序的 monotonic 各自從 0 起算
+def wait_work(minutes: float | None, mine: dict[Path, str], resume: str | None) -> int:
+    watching, last, ask_at = minutes is None, None, 0.0
+    if minutes is None:
+        print(f"tower: 看進度最多 {WATCH_SECONDS // 60} 分鐘（指令工具的 timeout 請設 10 分鐘；被提早切斷也沒關係，背景照做）", flush=True)
+        deadline = time.monotonic() + WATCH_SECONDS
+    else:
+        began, until, minutes = json.loads(resume) if resume else (T.read_json(T.STATUS).get("done", 0), time.time() + minutes * 60, minutes)
+        deadline = time.monotonic() + until - time.time()  # until 用系統時間跨 execv：macOS 的 Python 3.9 每個程序的 monotonic 各自從 0 起算
     while True:
         status = T.read_json(T.STATUS)
-        if status.get("state") == "unauthorized":
-            return unauthorized(status.get("error"))
+        state, error = status.get("state"), status.get("error")
+        if state == "unauthorized":
+            return unauthorized(error)
+        if state == "halted":
+            print(f"tower: {error}；背景 loop 已停單，不會自己重試，原因看 {T.LOG}。{STOP_RUN}")
+            return 2
         if status.get("stopped"):
             print(ENDED)
             return 0
+        note = f"錯誤：{error}；loop 會自己重試" if state == "error" else ""
         if (now := time.monotonic()) >= deadline:
             break
+        if watching:
+            line = f"{state}｜做完 {status.get('done', 0)} 張｜目前 {status.get('task') or '-'}｜上一張 {status.get('last') or '-'}"
+            if note:
+                line += f"\n（{note}）"
+            if line != last:
+                print(f"{T.now().astimezone().strftime('%H:%M:%S')} {line}", flush=True)
+                last = line
         if now >= ask_at:
             if any(T.code_hash(path) != digest for path, digest in mine.items()):
                 T.log("換成新版，重開 run --loop")
                 os.environ[RUN_RESUME] = json.dumps((began, until, minutes))
                 os.execv(sys.executable, [sys.executable, str(T.ME), "run", "--loop", "--minutes", f"{(deadline - now) / 60:.12f}"])
-            code, wait = ask(quiet=True)
+            code, wait = ask(quiet=not watching)
             if code is not None:
                 return code
             ask_at = time.monotonic() + wait
         time.sleep(min(15, max(0, deadline - time.monotonic())))
-        if not T.read_json(T.STATUS).get("stopped") and not ensure_loop(quiet=True):  # 喊停、401 時 loop 自己結束，不重開
+        if not watching and not T.read_json(T.STATUS).get("stopped") and not ensure_loop(quiet=True):
             return 1
+    if minutes is None:
+        print(f"下一步：{again()}。")
+        return 0
     done = int(status.get("done", 0))
-    error = f"｜錯誤（會自己重試）：{str(status.get('error'))[:120]}" if status.get("state") == "error" else ""
-    print(f"tower: {minutes:g} 分鐘內做完 {done - int(began)} 張（共 {done}）｜{status.get('state')}｜目前 {status.get('task') or '-'}{error}")
+    print(f"tower: {minutes:g} 分鐘內做完 {done - int(began)} 張（共 {done}）｜{state}｜目前 {status.get('task') or '-'}" + (f"｜{note}" if note else ""))
     print(f"下一步：{again()}。中間不用說話、不用問人。")
     return 0
 
@@ -500,7 +497,7 @@ def child_token(args: list[str], report: bool = False) -> int:
 
 def self_update() -> list[str]:
     """GET /update.json：Mini 部署時用簽任務的同一把 Ed25519 簽的各檔 SHA-256。驗簽、對象是這個 Tower、簽發時間不倒退，
-    再逐檔下載、比 SHA-256，全部對才換（原子取代）。這台沒裝的檔（例如 --no-report 沒有 report.py）不裝。
+    再逐檔下載、比 SHA-256，全部對才換（原子取代）。已知檔缺少時只補裝 tower_security.py 和 tower_desktop.py。
     清單裡這版不認得的檔名（新版多的模組）：簽章與雜湊一樣要對，裝在 tower.py 旁、最先裝（新版程式要 import）。回傳換了哪些檔。"""
     update = signed_update()
     if update is None:
@@ -517,7 +514,7 @@ def self_update() -> list[str]:
     try:
         for dest in targets:
             name = dest.name
-            if name not in files or (not dest.exists() and name != "tower_security.py" and name in known):
+            if name not in files or (not dest.exists() and name in known and name not in ("tower_security.py", "tower_desktop.py")):
                 continue
             if dest.exists() and hashlib.sha256(dest.read_bytes()).hexdigest() == files[name]:
                 continue
@@ -539,20 +536,23 @@ def self_update() -> list[str]:
 
 
 def stale_loop() -> int | None:
-    """背景 loop 還在跑舊版程式（status 的 code 和磁碟上的 tower.py 不同）、而且手上沒任務：回傳它的 pid，否則 None。"""
-    try:
-        status = json.loads(T.STATUS.read_text())
+    """查命令列前後都確認同一個 loop 仍跑舊版、沒任務、沒在復原或通報停單，才回傳它的 pid。"""
+    def stale_pid() -> int | None:
+        status = T.read_json(T.STATUS)
         pid = int(status.get("pid") or 0)
-    except (OSError, ValueError, TypeError):
-        return None
-    if pid <= 1 or pid == os.getpid() or status.get("code") == T.code_hash() or status.get("state") == "working":
-        return None
-    try:  # 每列「pid 命令列」，只認 pid 開頭的那列（沒有 /proc 的 macOS 問 ps）
+        if pid <= 1 or pid == os.getpid() or status.get("code") == T.code_hash() or status.get("state") in ("working", "halted") or recovering():
+            return None
+        return pid
+
+    try:
+        if (pid := stale_pid()) is None:
+            return None
+        # 每列「pid 命令列」，只認 pid 開頭的那列（沒有 /proc 的 macOS 問 ps）
         rows = ([f"{pid} " + Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")] if Path("/proc").is_dir()
                 else subprocess.run(["ps", "-o", "pid=,command=", "-p", str(pid)], capture_output=True, text=True, timeout=10).stdout.splitlines())
-    except (OSError, subprocess.SubprocessError):
+        return pid if any(row.split()[:1] == [str(pid)] and str(T.ME) in row and row.rstrip().endswith(" loop") for row in rows) and stale_pid() == pid else None
+    except (OSError, ValueError, TypeError, subprocess.SubprocessError):
         return None
-    return pid if any(row.split()[:1] == [str(pid)] and str(T.ME) in row and row.rstrip().endswith(" loop") for row in rows) else None
 
 
 def installed() -> bool:
@@ -588,15 +588,21 @@ class Chores(threading.Thread):
 
     def run(self) -> None:
         while not self.done.is_set():
-            try:
-                if not os.environ.get("TOWER_NO_UPDATE") and set(self_update()) - {"report.py", "release.py"}:
-                    self.restart.set()
-            except (OSError, subprocess.SubprocessError, ValueError) as e:
-                T.log(f"更新檢查失敗：{e}")
-            except T.Unauthorized:
-                pass  # loop 領任務時會看到 401 並停下
+            if updated():
+                self.restart.set()
             T.with_suppress(report_now)
             self.pause()
+
+
+def updated() -> bool:
+    """准更新的安裝版照 Mini 簽的清單換檔（self_update）。loop 載入的模組換了回 True，loop 該重開成新版。"""
+    try:
+        return installed() and not os.environ.get("TOWER_NO_UPDATE") and bool(set(self_update()) - {"report.py", "release.py"})
+    except (OSError, subprocess.SubprocessError, ValueError) as e:
+        T.log(f"更新檢查失敗：{e}")
+    except T.Unauthorized:
+        pass  # loop 領任務時會看到 401 並停下
+    return False
 
 
 def start_chores() -> threading.Event:
@@ -607,9 +613,25 @@ def start_chores() -> threading.Event:
     return chores.restart
 
 
+def reopen(lock) -> None:
+    """loop 重開成新版。鎖的 fd 不會傳下去，新的程序自己再拿。"""
+    T.log("換成新版，重開 loop")
+    lock.close()
+    os.execv(sys.executable, [sys.executable, str(T.ME), "loop"])
+
+
+def recover_desktop() -> str:
+    try:
+        user = T.security.checked_job_user(T.security.JOB_USER_NAME)
+        with desktop(user, open_desktop=False):
+            T.log("領單前收掉了上次沒收完的桌面")
+    except (T.Rejected, ImportError, OSError, subprocess.SubprocessError, ValueError, KeyError) as e:
+        return str(e) or type(e).__name__
+    return ""
+
+
 def ensure_loop(quiet: bool = False) -> bool:
-    """背景 loop 沒在跑就開一個（新 session，agent 的指令被砍也不會跟著死）。啟動就失敗回 False。"""
-    T.HOME.mkdir(parents=True, exist_ok=True)
+    """背景 loop 沒在跑就開一個（新 session，agent 的指令被砍也不會跟著死）。啟動就失敗回 False，復原停單由呼叫端照 status 結束。"""
     if installed() and not os.environ.get("TOWER_NO_UPDATE") and (pid := stale_loop()):  # 舊版 loop（例如更新前開的）不會自己換：收掉、下面開新版的
         quiet or print("tower: 背景 loop 還是舊版，重開成新版")
         T.log(f"收掉舊版 loop（pid {pid}）")
@@ -625,6 +647,8 @@ def ensure_loop(quiet: bool = False) -> bool:
     lock, proc = (T.HOME / "loop.lock").open("a"), None
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if T.read_json(T.STATUS).get("state") == "halted":
+            return True
         fcntl.flock(lock, fcntl.LOCK_UN)
         with (T.HOME / "loop.out").open("a") as out:
             proc = subprocess.Popen([sys.executable, str(T.ME), "loop"], stdin=subprocess.DEVNULL, stdout=out, stderr=out, start_new_session=True)
@@ -635,8 +659,10 @@ def ensure_loop(quiet: bool = False) -> bool:
     finally:
         lock.close()
     if proc is not None and proc.poll() not in (None, 0, 3):  # 0 是喊停或別的 loop 搶鎖、3 是 401，都往下看 status
-        print(f"tower: 背景 loop 啟動失敗（結束碼 {proc.returncode}），看 {T.HOME / 'loop.out'}", file=sys.stderr)
-        return False
+        status = T.read_json(T.STATUS)
+        if status.get("pid") != proc.pid or status.get("state") != "halted":  # 這次開的 loop 自己記下的復原停單也往下看 status，其他失敗只印在 loop.out
+            print(f"tower: 背景 loop 啟動失敗（結束碼 {proc.returncode}），看 {T.HOME / 'loop.out'}", file=sys.stderr)
+            return False
     return True
 
 
@@ -745,3 +771,17 @@ def settle(hurry: threading.Event) -> None:
     end = time.monotonic() + SETTLE_SECONDS
     while not hurry.wait(5) and time.monotonic() < end and os.getloadavg()[0] > (os.cpu_count() or 1):
         pass
+
+
+@overload
+def desktop(user, check, workspace: ContextManager[Path], /, *, open_desktop: bool = True) -> ContextManager[Path]: ...
+
+
+@overload
+def desktop(user, *, open_desktop: bool = True) -> ContextManager[None]: ...
+
+
+def desktop(user, *args, open_desktop: bool = True) -> ContextManager[Path | None]:
+    import tower_desktop
+    tower_desktop.T = T
+    return tower_desktop.desktop(user, *args, open_desktop=open_desktop)

@@ -12,15 +12,15 @@ python3 -c 'import hashlib,sys; h=hashlib.sha256(open(sys.argv[1],"rb").read()).
 sh ~/roa-install.sh {{TOWER_URL}}
 ```
 
-install.sh 只裝 SHA-256 和它裡面釘的一樣的 `tower.py`、`tower_agent.py`、`tower_security.py`、`release.py`、`report.py`，對不上的不裝。
+install.sh 只裝 SHA-256 和它裡面釘的一樣的 `tower.py`、`tower_agent.py`、`tower_desktop.py`、`tower_security.py`、`release.py`、`report.py`，對不上的不裝。
 
-裝 `age`、OpenSSL 3，Linux 另裝 bubblewrap（Linux 用 apt，Mac 用 Homebrew，缺才裝），把 `tower.py`、`tower_agent.py`、`tower_security.py`、`release.py` 放到 `~/.roa-tower/`；這台有 Claude Code 時，另外裝一個回報用量的 hook（先讀下面那段再決定）。不想裝 hook，把上面的最後一行換成：
+裝 `age`、OpenSSL 3，Linux 另裝 bubblewrap（Linux 用 apt，Mac 用 Homebrew，缺才裝），把 `tower.py`、`tower_agent.py`、`tower_desktop.py`、`tower_security.py`、`release.py` 放到 `~/.roa-tower/`；這台有 Claude Code 時，另外裝一個回報用量的 hook（先讀下面那段再決定）。不想裝 hook，把上面的最後一行換成：
 
 ```sh
 sh ~/roa-install.sh {{TOWER_URL}} --no-report
 ```
 
-最後一行是「裝好了」才繼續；連不到網址代表這個環境的網路白名單沒有 Tower 的網域，跟人說一聲就停。
+最後一行是「裝好了」才繼續。連不到網址時，跟人說一聲就停，可能是網路白名單沒有 Tower 的網域。
 
 ### install.sh 會裝的 hook（可以不裝）
 
@@ -32,7 +32,7 @@ sh ~/roa-install.sh {{TOWER_URL}} --no-report
 - 怎麼驗證：請求先不帶 key（靠這個環境的 network secret 在 proxy 補上）；回 401（沒設 network secret）且 `~/.roa-tower/key` 是自己的一般檔、權限 600、私用 `key-binding.json` 的來源及雜湊對應這把 key 與目的站時，才把那把報到 key 經 curl stdin 放進 `X-Inbox-Key` header 驗證（不寫進 log 或上傳內容），記在 `~/.claude/cloud-inbox/auth`。Claude 帳號的 `*` 和只回報的 `report` 都能寫 `transcript`，其他來源回 403，不影響工作。
 - 不裝的話：Tower 照樣能領工作、交成果、提問，只是這台的 token 用量和空轉次數不會計入統計。
 - 自己判斷：`{{TOWER_URL}}/install.sh`、`{{TOWER_URL}}/report.py` 可以先讀。這台的對話裡有不該離開這台的東西，或你的規則不准上傳對話紀錄，就用 `--no-report`。已經裝了想拿掉：刪掉 `~/.claude/settings.json` 裡指令含 `cloud-inbox/report.py` 的那兩個 hook，再刪掉 `~/.claude/cloud-inbox/report.py`（loop 只在這個檔在時才送）。
-- 自動更新：`~/.roa-tower/tower.py` 的背景 loop 每 10 分鐘讀 `{{TOWER_URL}}/update.json`（Cmini 部署時用簽任務的同一把 Ed25519 簽的各檔 SHA-256），簽章、對象、時間都對、下載的檔雜湊也對，才換掉 `tower_security.py`、`tower_agent.py`、`tower.py` 和已裝的 `report.py`、`release.py`（有裝回報就一起換那邊的 `tower_security.py`）；清單裡新版多的 `.py` 檔也一樣驗過才裝在 `tower.py` 旁。不要自動更新就在環境設 `TOWER_NO_UPDATE=1`。
+- 自動更新：`~/.roa-tower/tower.py` 的背景 loop 每 10 分鐘讀 `{{TOWER_URL}}/update.json`（Cmini 部署時用簽任務的同一把 Ed25519 簽的各檔 SHA-256），簽章、對象、時間都對、下載的檔雜湊也對，才換掉 `tower_security.py`、`tower_desktop.py`、`tower_agent.py`、`tower.py` 和已裝的 `report.py`、`release.py`（有裝回報就一起換那邊的 `tower_security.py`）；清單裡新版多的 `.py` 檔也一樣驗過才裝在 `tower.py` 旁。不要自動更新就在環境設 `TOWER_NO_UPDATE=1`。
 
 ## 2. 報到（一次）
 

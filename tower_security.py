@@ -355,9 +355,10 @@ PF_ANCHOR = "com.apple/roa-tower-job"  # /etc/pf.conf 本來就有 anchor "com.a
 SHIELD_SECONDS = 5
 
 
-def _guarded_ports(user) -> set[int]:
-    """任務帳號以外（runner、root…）的程序正在聽的 TCP port。用 root 列：runner 自己看不到別人的。"""
-    rows = _root("/usr/sbin/lsof", "-w", "-nP", "-iTCP", "-sTCP:LISTEN", f"-u^{user.pw_uid}", "-Fn", timeout=SHIELD_SECONDS)
+def _guarded_ports(user=None) -> set[int]:
+    """用 root 列出各帳號正在監聽的 TCP port。指定任務帳號時排除該 UID。"""
+    exclude = (f"-u^{user.pw_uid}",) if user is not None else ()
+    rows = _root("/usr/sbin/lsof", "-w", "-nP", "-iTCP", "-sTCP:LISTEN", *exclude, "-Fn", timeout=SHIELD_SECONDS)
     return {int(p) for p in re.findall(r"^n.*:(\d+)$", rows, re.M)} - {53}  # 保留本機 DNS
 
 

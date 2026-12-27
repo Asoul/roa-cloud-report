@@ -1,21 +1,26 @@
 """Roa Tower 要 agent 動腦的任務（code、review、research）：tower.py run 領一張、準備工作目錄、印說明；agent 做完 tower.py done
 交回；背景 tower.py beat 續租。也放 run 開背景 loop、收掉舊版 loop（ensure_loop、stale_loop），和 loop 的背景執行緒（Chores：自我更新的
-驗簽換檔 self_update、定期送對話紀錄）、子 session 的報到 token（child_token）、一次性雲端 Mac 沒單時先備好的 iOS 模擬器（SimPool）。從 tower.py 拆出來（檔案行數上限），不單獨執行：和 tower.py 放同一個目錄（install.sh 一起裝），
+驗簽換檔 self_update、定期送對話紀錄）、子 session 的報到 token（child_token）、一次性雲端 Mac 沒單時先備好的 iOS 模擬器（SimPool）、任務帳號自己的桌面（desktop）。從 tower.py 拆出來（檔案行數上限），不單獨執行：和 tower.py 放同一個目錄（install.sh 一起裝），
 由 tower.py 的 agent() 載入。T 是載入這支的 tower.py，HTTP、驗簽、下載快照、加密交件都用它的。"""
 from __future__ import annotations
 
 import base64
+import ctypes
 import fcntl
 import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
 import signal
+import socket
+import struct
 import subprocess
 import sys
 import threading
 import time
+from contextlib import ExitStack, contextmanager, suppress
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -745,3 +750,163 @@ def settle(hurry: threading.Event) -> None:
     end = time.monotonic() + SETTLE_SECONDS
     while not hurry.wait(5) and time.monotonic() < end and os.getloadavg()[0] > (os.cpu_count() or 1):
         pass
+
+
+# ---------------------------------------------------------------- 任務帳號自己的桌面（一次性雲端 Mac，body.desktop）
+
+SHARING = "com.apple.screensharing"
+SHARING_PORT = 5900
+DESKTOP_SECONDS = 90
+SEEN = ("DidSeeCloudSetup", "DidSeePrivacy", "DidSeeSiriSetup", "DidSeeAppearanceSetup", "DidSeeAccessibility", "DidSeeScreenTime",
+        "DidSeeTouchIDSetup", "DidSeeIntelligence", "DidSeeTermsOfAddress", "DidSeeLockdownMode", "DidSeeAvatarSetup")  # 設定輔助程式不要跳出來
+
+
+def _as_job(user, *argv: str) -> int:
+    cmd, env = T.security.native_command(user, list(argv), {}, cwd=user.pw_dir)
+    return subprocess.run(cmd, env=env, capture_output=True, timeout=60).returncode
+
+
+def _launchctl(*argv: str) -> bool:
+    return subprocess.run(["/usr/bin/sudo", "-n", "/bin/launchctl", *argv], capture_output=True, timeout=30).returncode == 0
+
+
+def _wait(test, seconds: float | None = None) -> Any:
+    end = time.monotonic() + (DESKTOP_SECONDS if seconds is None else seconds)
+    while not (ok := test()) and time.monotonic() < end:
+        time.sleep(0.5)
+    return ok
+
+
+def _set_password(user, password: str) -> None:
+    T.security._root("/usr/bin/dscl", ".", stdin=f"passwd /Users/{user.pw_name} {password}\nquit\n")  # 走 stdin，ps 看不到
+
+
+def _aes_ecb(key: bytes, data: bytes) -> bytes:
+    crypt, out, moved = ctypes.CDLL("/usr/lib/libSystem.B.dylib").CCCrypt, ctypes.create_string_buffer(len(data)), ctypes.c_size_t()
+    crypt.argtypes = [*[ctypes.c_uint32] * 3, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t,
+                      ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p]
+    if crypt(0, 0, 2, key, len(key), None, data, len(data), out, len(data), ctypes.byref(moved)):
+        raise OSError("AES 加密失敗")
+    return out.raw
+
+
+def sharing_login(sock, name: str, password: str) -> None:
+    """RFB 的 Apple 帳號登入（安全類型 30：DH、AES-128-ECB）。不是主控台那個人登入時，macOS 開一個他自己的 session。"""
+    def read(count: int) -> bytes:
+        data = b""
+        while len(data) < count:
+            if not (more := sock.recv(count - len(data))):
+                raise OSError("螢幕共享斷線")
+            data += more
+        return data
+    read(12)
+    sock.sendall(b"RFB 003.889\n")
+    if 30 not in read(read(1)[0]):
+        raise OSError("螢幕共享不收帳號登入")
+    sock.sendall(b"\x1e")
+    generator, size = struct.unpack("!HH", read(4))
+    prime, theirs = int.from_bytes(read(size), "big"), int.from_bytes(read(size), "big")
+    mine = secrets.randbits(size * 8 - 1)
+    key = hashlib.md5(pow(theirs, mine, prime).to_bytes(size, "big"), usedforsecurity=False).digest()
+    block = b"".join(text.encode().ljust(64, b"\0") for text in (name, password))
+    sock.sendall(_aes_ecb(key, block) + pow(generator, mine, prime).to_bytes(size, "big"))
+    if any(read(4)):
+        raise OSError("任務帳號登不進螢幕共享")
+    sock.sendall(b"\0")
+    read(24)
+
+
+def _sharing_socket():
+    """服務剛關過時，bootstrap 要重試，port 也晚一點才開始聽。"""
+    _launchctl("bootstrap", "system", f"/System/Library/LaunchDaemons/{SHARING}.plist")
+    with suppress(OSError):
+        return socket.create_connection(("127.0.0.1", SHARING_PORT), 5)
+    return None
+
+
+def _sharing_off() -> None:
+    _launchctl("bootout", f"system/{SHARING}")  # launchd 不是馬上收完，port 晚一點才放，所以等到沒人在聽
+    if not _launchctl("disable", f"system/{SHARING}") or not _wait(lambda: SHARING_PORT not in T.security._guarded_ports()):
+        raise OSError("螢幕共享關不掉")
+
+
+def _desktop_off(user) -> None:
+    gui = f"gui/{user.pw_uid}"
+
+    def logout() -> bool:
+        _launchctl("bootout", gui)
+        return not _launchctl("print", gui)
+
+    try:
+        _sharing_off()
+    finally:
+        if _launchctl("print", gui) and not _wait(logout, 30):
+            raise OSError("任務帳號的桌面收不掉")
+
+
+def _desktop_on(user, reset_password) -> None:
+    for key in SEEN:
+        _as_job(user, "/usr/bin/defaults", "write", "com.apple.SetupAssistant", key, "-bool", "true")
+    for key, field in (("LastSeenCloudProductVersion", "-productVersion"), ("LastSeenBuddyBuildVersion", "-buildVersion")):
+        seen = subprocess.run(["/usr/bin/sw_vers", field], capture_output=True, text=True, timeout=30).stdout.strip()
+        _as_job(user, "/usr/bin/defaults", "write", "com.apple.SetupAssistant", key, "-string", seen)
+    _as_job(user, "/usr/bin/touch", f"{user.pw_dir}/.skipbuddy")  # 第一次登入前就要有，否則設定輔助程式擋著，Dock 不會起來
+    _as_job(user, "/usr/bin/defaults", "-currentHost", "write", "com.apple.screensaver", "idleTime", "-int", "0")
+    T.security._root("/usr/sbin/dseditgroup", "-o", "edit", "-a", user.pw_name, "-t", "user", "com.apple.access_screensharing")
+    with ExitStack() as stack:
+        password = secrets.token_hex(16)
+        try:
+            _set_password(user, password)
+            _launchctl("enable", f"system/{SHARING}")
+            if not (sock := _wait(_sharing_socket, 30)):
+                raise OSError("螢幕共享開不起來")
+            stack.enter_context(sock)
+            sock.settimeout(DESKTOP_SECONDS)
+            sharing_login(sock, user.pw_name, password)
+        finally:
+            reset_password()
+        if not _wait(lambda: _as_job(user, "/usr/bin/pgrep", "-u", str(user.pw_uid), "-x", "Dock") == 0):
+            raise OSError("任務帳號登入了，桌面沒起來")
+    _sharing_off()  # 畫面留著，port 不留
+
+
+@contextmanager
+def desktop(user, *, open_desktop: bool = True):
+    """清理上次的桌面。需要桌面時另開，做完登出。"""
+    if os.environ.get("TOWER_JOB_USER") or not T.security.disposable_mac():
+        raise T.Rejected("只有一次性雲端 Mac 的自建任務帳號能開桌面")
+    marker = T.DESKTOP_ACTIVE
+    marked = password_reset = False
+
+    def reset_password() -> None:
+        nonlocal password_reset
+        _set_password(user, secrets.token_hex(32))
+        password_reset = True
+
+    def cleanup() -> None:
+        _desktop_off(user)
+        if password_reset:
+            marker.unlink()
+
+    try:
+        _desktop_off(user)
+        if marker.exists():
+            reset_password()
+            marker.unlink()
+        if open_desktop:
+            marker.touch(mode=0o600, exist_ok=False)
+            marked, password_reset = True, False
+            began = time.monotonic()
+            _desktop_on(user, reset_password)
+            T.log(f"任務帳號的桌面開好了（{time.monotonic() - began:.1f} 秒）")
+    except (OSError, subprocess.SubprocessError, ValueError, struct.error) as e:
+        if marked:
+            with suppress(OSError, subprocess.SubprocessError):
+                cleanup()
+        action = "任務帳號的桌面開不起來" if open_desktop else "上次的桌面收不掉"
+        raise T.Rejected(f"{action}：{e}"[:300]) from e
+    try:
+        yield
+    finally:
+        if open_desktop:
+            cleanup()

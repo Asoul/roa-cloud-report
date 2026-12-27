@@ -18,7 +18,7 @@ import threading
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, ContextManager, overload
 
 T: Any = None  # 載入這支的 tower.py 模組（tower.py 的 agent() 設）
 AGENT_MAX_SECONDS = 4 * 3600  # agent 任務最多續租這麼久，session 斷了也會放掉，讓別人接
@@ -370,10 +370,11 @@ def watch() -> int:
             ask_at = time.monotonic() + wait
         status = T.read_json(T.STATUS)
         line = f"{status.get('state')}｜做完 {status.get('done', 0)} 張｜目前 {status.get('task') or '-'}｜上一張 {status.get('last') or '-'}"
+        if status.get("state") == "error":
+            retry = "loop 會自己重試" if status.get("loop") else f"背景 loop 已停單，不會自己重試，原因看 {T.LOG}"
+            line += f"\n（錯誤：{status.get('error')}；{retry}）"
         if line != last:
             print(f"{T.now().astimezone().strftime('%H:%M:%S')} {line}", flush=True)
-            if status.get("state") == "error":
-                print(f"（錯誤：{status.get('error')}；loop 會自己重試）", flush=True)
             last = line
         if status.get("state") == "unauthorized":
             return unauthorized(status.get("error"))
@@ -500,7 +501,7 @@ def child_token(args: list[str], report: bool = False) -> int:
 
 def self_update() -> list[str]:
     """GET /update.json：Mini 部署時用簽任務的同一把 Ed25519 簽的各檔 SHA-256。驗簽、對象是這個 Tower、簽發時間不倒退，
-    再逐檔下載、比 SHA-256，全部對才換（原子取代）。這台沒裝的檔（例如 --no-report 沒有 report.py）不裝。
+    再逐檔下載、比 SHA-256，全部對才換（原子取代）。已知檔缺少時只補裝 tower_security.py 和 tower_desktop.py。
     清單裡這版不認得的檔名（新版多的模組）：簽章與雜湊一樣要對，裝在 tower.py 旁、最先裝（新版程式要 import）。回傳換了哪些檔。"""
     update = signed_update()
     if update is None:
@@ -517,7 +518,7 @@ def self_update() -> list[str]:
     try:
         for dest in targets:
             name = dest.name
-            if name not in files or (not dest.exists() and name != "tower_security.py" and name in known):
+            if name not in files or (not dest.exists() and name in known and name not in ("tower_security.py", "tower_desktop.py")):
                 continue
             if dest.exists() and hashlib.sha256(dest.read_bytes()).hexdigest() == files[name]:
                 continue
@@ -588,15 +589,21 @@ class Chores(threading.Thread):
 
     def run(self) -> None:
         while not self.done.is_set():
-            try:
-                if not os.environ.get("TOWER_NO_UPDATE") and set(self_update()) - {"report.py", "release.py"}:
-                    self.restart.set()
-            except (OSError, subprocess.SubprocessError, ValueError) as e:
-                T.log(f"更新檢查失敗：{e}")
-            except T.Unauthorized:
-                pass  # loop 領任務時會看到 401 並停下
+            if updated():
+                self.restart.set()
             T.with_suppress(report_now)
             self.pause()
+
+
+def updated() -> bool:
+    """准更新的安裝版照 Mini 簽的清單換檔（self_update）。loop 載入的模組換了回 True，loop 該重開成新版。"""
+    try:
+        return installed() and not os.environ.get("TOWER_NO_UPDATE") and bool(set(self_update()) - {"report.py", "release.py"})
+    except (OSError, subprocess.SubprocessError, ValueError) as e:
+        T.log(f"更新檢查失敗：{e}")
+    except T.Unauthorized:
+        pass  # loop 領任務時會看到 401 並停下
+    return False
 
 
 def start_chores() -> threading.Event:
@@ -605,6 +612,23 @@ def start_chores() -> threading.Event:
     if installed():
         chores.start()
     return chores.restart
+
+
+def reopen(lock) -> None:
+    """loop 重開成新版。鎖的 fd 不會傳下去，新的程序自己再拿。"""
+    T.log("換成新版，重開 loop")
+    lock.close()
+    os.execv(sys.executable, [sys.executable, str(T.ME), "loop"])
+
+
+def recover_desktop() -> str:
+    try:
+        user = T.security.checked_job_user(T.security.JOB_USER_NAME)
+        with desktop(user, open_desktop=False):
+            T.log("領單前收掉了上次沒收完的桌面")
+    except (T.Rejected, ImportError, OSError, subprocess.SubprocessError, ValueError, KeyError) as e:
+        return str(e) or type(e).__name__
+    return ""
 
 
 def ensure_loop(quiet: bool = False) -> bool:
@@ -745,3 +769,17 @@ def settle(hurry: threading.Event) -> None:
     end = time.monotonic() + SETTLE_SECONDS
     while not hurry.wait(5) and time.monotonic() < end and os.getloadavg()[0] > (os.cpu_count() or 1):
         pass
+
+
+@overload
+def desktop(user, check, workspace: ContextManager[Path], /, *, open_desktop: bool = True) -> ContextManager[Path]: ...
+
+
+@overload
+def desktop(user, *, open_desktop: bool = True) -> ContextManager[None]: ...
+
+
+def desktop(user, *args, open_desktop: bool = True) -> ContextManager[Path | None]:
+    import tower_desktop
+    tower_desktop.T = T
+    return tower_desktop.desktop(user, *args, open_desktop=open_desktop)

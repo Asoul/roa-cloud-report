@@ -19,7 +19,7 @@ python3 -c 'import hashlib,sys; h=hashlib.sha256(open(sys.argv[1],"rb").read()).
 sh ~/roa-install.sh {{TOWER_URL}}
 ```
 
-安裝程式會補裝 `age`、OpenSSL 和 Linux 上的 bubblewrap，把 `tower.py`、`tower_agent.py`、`tower_security.py`、`release.py` 放到 `~/.roa-tower/`。一次性雲端 Mac 沒設 `TOWER_JOB_USER` 時，即使只回報，也會執行 `tower.py job-user`，嘗試建立任務帳號並設定該帳號的 Git 信任目錄。有 Claude Code 時，會把 `report.py`、`tower_security.py` 放到 `~/.claude/cloud-inbox/`，並在 `~/.claude/settings.json` 加 `Stop`、`SessionEnd` hook，每輪結束在背景送一次新增的部分。最後一行是「裝好了」才繼續。連不到網址時，跟人說一聲就停，可能是網路白名單沒有 Tower 的網域。
+安裝程式會補裝 `age`、OpenSSL 和 Linux 上的 bubblewrap，把 `tower.py`、`tower_agent.py`、`tower_desktop.py`、`tower_security.py`、`release.py` 放到 `~/.roa-tower/`。一次性雲端 Mac 沒設 `TOWER_JOB_USER` 時，即使只回報，也會執行 `tower.py job-user`，嘗試建立任務帳號並設定該帳號的 Git 信任目錄。有 Claude Code 時，會把 `report.py`、`tower_security.py` 放到 `~/.claude/cloud-inbox/`，並在 `~/.claude/settings.json` 加 `Stop`、`SessionEnd` hook，每輪結束在背景送一次新增的部分。最後一行是「裝好了」才繼續。連不到網址時，跟人說一聲就停，可能是網路白名單沒有 Tower 的網域。
 
 ## 2. 報到（一次）
 
@@ -42,7 +42,7 @@ python3 ~/.claude/cloud-inbox/report.py send; python3 ~/.claude/cloud-inbox/repo
 
 ## 另一台雲端機器要回報時
 
-- **能領任務且能寫 `transcript` 的主串**等尚未回報的機器準備好，再執行 `python3 ~/.roa-tower/tower.py report-token`。成功時把最後一行原封不動交給那台，新開的放進第一句話。一張一台，預設 10 分鐘（`--ttl` 可指定 30 到 1800 秒），Tower 自訂每帳號每 UTC 日最多 60 張。主串的報到 key 剩 6 天內會嘗試續期，仍剩不到一天會收到 `key_expiring`。舊版主串缺少指令時，用 Cmini 給的新雜湊照第 1 步更新，`sh` 後加 `--no-report` 只更新派工程式。若 Worker 回的是派工 token，指令會失敗且不顯示 token，待該站更新後再申請。
+- **能領任務且能寫 `transcript` 的主串**等尚未回報的機器準備好，再執行 `python3 ~/.roa-tower/tower.py report-token`。成功時把最後一行原封不動交給那台，新開的放進第一句話。一張一台，預設 10 分鐘（`--ttl` 可指定 30 到 1800 秒），Tower 自訂每帳號每 UTC 日最多 60 張。主串的報到 key 剩 6 天內會嘗試續期，仍剩不到一天會收到 `key_expiring`。舊版主串缺少指令時，用 Cmini 給的新雜湊照第 1 步更新，最後一行用 `sh ~/roa-install.sh {{TOWER_URL}} --no-report`，只更新派工程式。若 Worker 回的是派工 token，指令會失敗且不顯示 token，待該站更新後再申請。
 - **只回報的機器**不能發 token。第 2 步顯示「這張 token 用完了」就不要轉，請主串替其他機器申請。只有 Cmini 發的多次 token 可以轉貼原句（最長 2 小時，合計最多 30 次）。「還能給 N 台用」是報到當時所有機器合計剩下的次數，每台各換一把 key。
 
 ## 這樣安全嗎（照實說）

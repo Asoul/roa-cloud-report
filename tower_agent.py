@@ -1,5 +1,5 @@
 """Roa Tower 要 agent 動腦的任務（code、review、research）：tower.py run 領一張、準備工作目錄、印說明；agent 做完 tower.py done
-交回；背景 tower.py beat 續租。也放 run 開背景 loop、收掉舊版 loop（ensure_loop、stale_loop），和 loop 的背景執行緒（Chores：自我更新的
+交回；背景 tower.py beat 續租。也放 run 開背景 loop、請舊版 loop 換版（ensure_loop、stale_loop、hand_over），和 loop 的背景執行緒（Chores：自我更新的
 驗簽換檔 self_update、定期送對話紀錄）、子 session 的報到 token（child_token）、一次性雲端 Mac 沒單時先備好的 iOS 模擬器（SimPool）。從 tower.py 拆出來（檔案行數上限），不單獨執行：和 tower.py 放同一個目錄（install.sh 一起裝），
 由 tower.py 的 agent() 載入。T 是載入這支的 tower.py，HTTP、驗簽、下載快照、加密交件都用它的。"""
 from __future__ import annotations
@@ -11,11 +11,11 @@ import json
 import os
 import re
 import shutil
-import signal
 import subprocess
 import sys
 import threading
 import time
+from contextlib import ExitStack
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -59,54 +59,103 @@ def agent_dir() -> Path:
 
 
 def agent_current() -> dict | None:
-    try:
-        cur = json.loads((agent_dir() / "current.json").read_text())
-        return cur if isinstance(cur, dict) else None
-    except (OSError, ValueError):
-        return None
+    cur = T.read_json(agent_dir() / "current.json")
+    return cur if isinstance(cur, dict) and cur else None
 
 
-def save_current(cur: dict | None) -> None:
+def save_current(cur: dict | None, same: dict | None = None) -> bool:
+    """持 current.lock 更新；給了 same，就核對 id 和租約，刪除時先清工作目錄。"""
     current = agent_dir() / "current.json"
     current.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     current.parent.chmod(0o700)
-    if cur is None:
-        current.unlink(missing_ok=True)
-        return
-    tmp = current.with_suffix(f".{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(cur, ensure_ascii=False, indent=1))
-    os.replace(tmp, current)
+    with current.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if same is not None:
+            if not (held := agent_current()) or (held.get("id"), held.get("lease")) != (same.get("id"), same.get("lease")):
+                return False
+            if cur is None:
+                shutil.rmtree(held["dir"], ignore_errors=True)
+            cur = None if cur is None else {**held, **cur}
+        if cur is None:
+            current.unlink(missing_ok=True)
+        else:
+            tmp = current.with_suffix(f".{os.getpid()}.tmp")
+            tmp.write_text(json.dumps(cur, ensure_ascii=False, indent=1))
+            os.replace(tmp, current)
+        return True
+
+
+def lease_lost(cur: dict, held: dict | None = None) -> str:
+    """領單、續租、交付、task-exec、done 共用的判定：cur 那份租約不在手上（換了別張、已放掉）、續租程序已記 lost，或過了最後確認的截止時間，回原因；還有效回空字串。
+    until 從送出領單或上次成功續租的請求起算一個租期，用系統時間跨程序；舊版留下的票沒有 until，不看截止時間。held 給還沒登記的票自己（登記前要拒收時），只看它的截止時間。"""
+    held = held or agent_current()
+    if not held or (held.get("id"), held.get("lease")) != (cur.get("id"), cur.get("lease")):
+        return "手上已不是這份租約"
+    return held.get("lost") or ("續租沒成功，過了截止時間" if time.time() >= float(held.get("until") or "inf") else "")
+
+
+def prepared(cur: dict) -> bool:
+    """說明寫完才算備妥。沒有 ready 欄的是換版前領的票，那時登記了就交付，照舊算備妥，做到一半的不因換版或續租寫入 until 被收掉。"""
+    return bool(cur.get("ready", True))
+
+
+def given(cur: dict) -> bool:
+    """印過 TASK.md 的路徑才算交給了 agent：task-exec、done 只認交過的，停單時沒交過的收掉。沒有 given 欄的是換版前領的票，那時備妥就交付，照舊算交過。"""
+    return prepared(cur) and bool(cur.get("given", True))
+
+
+def lease_error(cur: dict, held: dict | None = None) -> Exception | None:
+    if not (lost := lease_lost(cur, held)):
+        return None
+    return T.Unauthorized("key 被撤或過期") if lost == "unauthorized" else T.LeaseLost(f"租約沒了（{lost}）")
+
+
+def check_lease(cur: dict, held: dict | None = None) -> None:
+    if error := lease_error(cur, held):
+        raise error
 
 
 def claim_agent() -> dict:
-    """領一張 agent 任務並準備好工作目錄：{"task": current 或 None, "stop", "wait", "did"}。"""
-    reply, task = T.claim(T.AGENT_KINDS)
+    """領一張 agent 任務並備好工作目錄，途中停單就把讀到的狀態交給 ask。"""
+    reply, task = T.claim(T.AGENT_KINDS)  # 桌面未確認收妥（含查不到 VM 身分）或已停單，claim 送出前就擋下，回 15 秒後再看
     if not task:
         return {"task": None, "stop": bool(reply.get("stop")), "wait": reply.get("wait", 60), "did": None}
-    task_id, lease, nonce = task["id"], task["lease"], None
+    if (status := T.read_json(T.STATUS)).get("state") == "halted":
+        return {"halted": status}
+    task_id, lease, head = task["id"], task["lease"], {}
     T.log(f"agent 領到 {task_id}（第 {task.get('attempt')} 次）")
     try:
         head, body = T.verify(task_id, str(task.get("envelope")), str(reply.get("account") or ""), T.AGENT_KINDS)
-        nonce = head["nonce"]
-        cur = prepare_agent(task_id, lease, head, body, int(task.get("attempt") or 1), float(task.get("lease_seconds") or 300))
+        with ExitStack() as pending:  # 驗過簽章時還沒建目錄。只清理這次已建立的目錄和票。
+            cur = prepare_agent(task, head, body, pending)
+            pending.pop_all()
         return {"task": cur, "stop": False, "wait": 0, "did": None}
-    except T.Rejected as e:
-        T.log(f"拒收 {task_id}：{e}")
-        T.with_suppress(lambda: T.call_json("POST", f"/v1/tasks/{task_id}/reject", {"reason": str(e)}, lease))
-        if nonce:
-            T.remember(nonce)
-        shutil.rmtree(agent_dir() / task_id, ignore_errors=True)
-        return {"task": None, "stop": False, "wait": 0, "did": f"{task_id} 拒收：{e}"}
-    except T.LeaseLost as e:
-        shutil.rmtree(agent_dir() / task_id, ignore_errors=True)
-        return {"task": None, "stop": False, "wait": 0, "did": f"{task_id} 放棄：{e}"}
+    except (T.Rejected, T.LeaseLost, T.Unauthorized, OSError, subprocess.SubprocessError, ValueError, KeyError) as e:
+        with T.STATUS.with_suffix(".lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH)  # 與 write_status 互斥：沒停單才拒收，拒收送完前寫不進停單
+            if (status := T.read_json(T.STATUS)).get("state") == "halted":
+                return {"halted": status}
+            if isinstance(e, T.Rejected):
+                T.log(did := T.reject(task_id, lease, head.get("nonce"), e))
+            elif isinstance(e, T.LeaseLost):
+                did = f"{task_id} 放棄：{e}"
+            else:
+                raise
+        return {"task": None, "stop": False, "wait": 0, "did": did}
+    finally:
+        vars(T.TASK).clear()  # 準備時掛的租約檢查只管這張
 
 
-def prepare_agent(task_id: str, lease: str, head: dict, body: dict, attempt: int, lease_seconds: float) -> dict:
+def prepare_agent(task: dict, head: dict, body: dict, pending: ExitStack) -> dict:
+    task_id, lease, attempt, term = task["id"], task["lease"], int(task.get("attempt") or 1), float(task.get("lease_seconds") or 300)
     kind, prompt, schema = head["kind"], body.get("prompt"), body.get("schema")
+    tools, artifacts, base = body.get("tools"), body.get("artifacts"), agent_dir() / task_id
+    cur = {"id": task_id, "kind": kind, "lease": lease, "nonce": head["nonce"], "attempt": attempt, "dir": str(base), "repo": None,
+           "sha": body.get("sha"), "schema": schema is not None, "artifacts": artifacts, "claimed_at": time.time(), "lease_seconds": term, "tools": tools,
+           "until": time.time() + task.get("until", time.monotonic() + term) - time.monotonic(), "ready": False, "given": False}  # claim 用單調時鐘記的截止時間；票要跨程序看，換成系統時間
+    pending.push(lambda error, *_: check_lease(cur, cur) if error is T.Rejected else None)  # 登記前要拒收（說明、截圖規則、工具清單不對）時已過截止時間：也照失效停手
     if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 200_000 or not (schema is None or isinstance(schema, dict)):
         raise T.Rejected(f"{kind} 內容不對")
-    tools, artifacts = body.get("tools"), body.get("artifacts")
     if artifacts is not None and not (kind == "code" and isinstance(artifacts, list) and 0 < len(artifacts) <= 16
                                       and all(T.security.safe_glob(p) for p in artifacts)):
         raise T.Rejected("artifacts 不對")
@@ -117,14 +166,20 @@ def prepare_agent(task_id: str, lease: str, head: dict, body: dict, attempt: int
             T.security.tool_list(tools)
         except ValueError as e:
             raise T.Rejected(f"tools 不對：{e}") from e
-    base = agent_dir() / task_id
     base.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     base.parent.chmod(0o700)
     shutil.rmtree(base, ignore_errors=True)
     base.mkdir(mode=0o700)
+    pending.callback(shutil.rmtree, base, ignore_errors=True)
+    save_current(cur)
+    pending.pop_all()  # 發布後只讓持有目前租約的程序清這個目錄
+    pending.callback(save_current, None, cur)
+    pending.push(lambda error, *_: check_lease(cur) if error is T.Rejected else None)  # 要拒收時租約已失效：改照失效停手，不拒收、不記 nonce
+    T.TASK.check = lambda: check_lease(cur)  # 快照環境探測和每道 Git 指令開程序前都問（tower.py 的 as_job），途中失效就不開下一道
+    start_beat()  # 下載快照、第一次裝工具都可能比租約久：第一份快照前就開始續租
     repo_dir, where = None, f"這張不需要程式，答案寫進 `{base / 'report.md'}`。"
     if kind in ("code", "review"):
-        repo_dir = T.fetch_tree(task_id, lease, {**body, "git": False}, base)
+        repo_dir = T.fetch_tree(task_id, lease, {**body, "git": False}, base, lambda: check_lease(cur))
         where = f"工作目錄 `{repo_dir}` 是這一版的快照（沒有歷史），tower-base 是基準、tower-head 是起點。"
         diff = body.get("base_diff")
         T.git(repo_dir, "init", "-q", "-b", "main")
@@ -140,6 +195,8 @@ def prepare_agent(task_id: str, lease: str, head: dict, body: dict, attempt: int
         T.git(repo_dir, "tag", "tower-head")
         if T.git(repo_dir, "rev-parse", "-q", "--verify", "tower-base", check=False).returncode:
             T.git(repo_dir, "tag", "tower-base")
+        cur["repo"] = str(repo_dir)
+        save_current({"repo": cur["repo"]}, cur)  # 只補這一欄：整張寫回會蓋掉續租程序延長的 until
     finish = "改動直接改在工作目錄（不用 commit，程式會收 tower-head 之後的所有改動）；" if repo_dir else f"報告寫進 `{base / 'report.md'}`；"
     if schema is not None:
         (base / "schema.json").write_text(json.dumps(schema, ensure_ascii=False, indent=1))
@@ -147,22 +204,19 @@ def prepare_agent(task_id: str, lease: str, head: dict, body: dict, attempt: int
     if artifacts:
         finish += (f"截圖放在工作目錄裡符合 {'、'.join(f'`{p}`' for p in artifacts)} 的位置（最多 {ARTIFACT_FILES} 張 PNG），"
                    "`done` 會另外交回，不算進改動；")
-    cur = {"id": task_id, "kind": kind, "lease": lease, "nonce": head["nonce"], "attempt": attempt, "dir": str(base),
-           "repo": str(repo_dir) if repo_dir else None, "sha": body.get("sha"), "schema": schema is not None, "artifacts": artifacts,
-           "claimed_at": time.time(), "lease_seconds": lease_seconds, "tools": tools}
-    save_current(cur)
-    start_beat()  # 第一次裝工具可能比租約久，先開始續租
     if tools is not None:
         try:
-            T.security.prepare_tools(T.HOME, tools)
+            T.security.prepare_tools(T.HOME, tools, lambda: check_lease(cur))
             where += (f"\n`task-exec` 的唯讀工具有 {'、'.join(sorted({item['kind'] for item in tools}))}（{T.security.TOOLS_MOUNT}，已設 PATH 和環境變數）。"
                       "每次都開新的斷網沙盒，要一起開著的程式（例如網頁伺服器和瀏覽器）放在同一個 `task-exec bash -c '…'` 裡。")
         except (OSError, ValueError) as e:
             where += f"\n這張要的工具沒裝好（{str(e)[:300]}），`task-exec` 每次會再試一次；還是不行、又少不了它就放棄這張。"
+    check_lease(cur)  # 準備時續租程序可能已記 lost、過了截止時間，或這張被重領：不寫說明，pending 只清仍屬這份租約的票
     (base / "TASK.md").write_text(TASK_RULES.format(id=task_id, kind=kind, attempt=attempt, where=where, finish=finish, me=T.ME,
                                                     hours=AGENT_MAX_SECONDS // 3600) + prompt.strip() + "\n")
+    save_current({"ready": True}, cur)  # 說明寫完才算備妥，印出說明的路徑才算交付（deliver）：沒交付的票不給 task-exec 和 done 用
     T.write_status(agent_task=task_id)
-    return cur
+    return {**cur, "ready": True}
 
 
 def start_beat() -> None:
@@ -171,53 +225,59 @@ def start_beat() -> None:
 
 
 def agent_beat() -> int:
-    """背景續租手上那張 agent 任務，直到交了、被取消、被別人接走或超過 AGENT_MAX_SECONDS。"""
-    cur = agent_current()
-    if not cur:
+    """背景續租手上那張 agent 任務，直到交了、被取消、被別人接走、過了截止時間或超過 AGENT_MAX_SECONDS。"""
+    if not (cur := agent_current()):
         return 0
-    lock = (agent_dir() / f"{cur['id']}.beat").open("w")
+    lock = (agent_dir() / f"{cur['id']}.{cur.get('attempt', 0)}.beat").open("w")
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         return 0
-    every = min(T.HEARTBEAT_SECONDS, float(cur.get("lease_seconds") or 300) / 3)
+    term = float(cur.get("lease_seconds") or 300)
     while True:
-        time.sleep(every)
-        now_cur = agent_current()
-        if not now_cur or now_cur.get("id") != cur["id"] or now_cur.get("lost"):
+        time.sleep(min(T.HEARTBEAT_SECONDS, term / 3))
+        halted(quiet=True)  # 停單時還沒交給 agent 的票在這裡收掉（工具被切斷後沒有 run 來收也一樣），下一行就停、不再續租
+        if lost := lease_lost(cur):  # 續租一直連不上或回 5xx 就收不到失效訊號：過了截止時間在這裡記下
+            save_current({"lost": lost}, cur)
             return 0
         if time.time() - float(cur["claimed_at"]) > AGENT_MAX_SECONDS:
-            save_current({**now_cur, "lost": "超過時限，放掉讓別人接"})
+            save_current({"lost": "超過時限，放掉讓別人接"}, cur)
             return 0
         try:
-            code, reply = T.call_json("POST", f"/v1/tasks/{cur['id']}/heartbeat", lease=cur["lease"])
+            asked, (code, reply) = time.time(), T.call_json("POST", f"/v1/tasks/{cur['id']}/heartbeat", lease=cur["lease"])
         except T.Unauthorized:
-            latest = agent_current()
-            if latest and latest.get("id") == cur["id"]:
-                save_current({**latest, "lost": "unauthorized"})
+            save_current({"lost": "unauthorized"}, cur)
             return 0
         except (OSError, subprocess.SubprocessError) as e:
             T.log(f"heartbeat {cur['id']} 失敗（下次再試）：{e}")
             continue
         if code == 409:
-            latest = agent_current()
-            if latest and latest.get("id") == cur["id"]:
-                save_current({**latest, "lost": reply.get("error") or "lease_lost"})
+            save_current({"lost": reply.get("error") or "lease_lost"}, cur)
             return 0
+        if code == 200 and type(reply.get("lease_until")) in (int, float):  # 同 tower.py 的 Beat：續成功才從送出請求起算往後推，連不上或 5xx 不推；核對過 id 和租約，晚到的舊回覆動不到重領的票
+            save_current({"until": asked + term}, cur)
 
 
 def task_exec(argv: list[str]) -> int:
-    cur = agent_current()
-    if not argv or not cur or cur.get("lost") or not cur.get("repo"):
+    def refused() -> int:
         print("tower: task-exec 需要有效租約、快照工作目錄及指令", file=sys.stderr)
         return 2
+
+    halted(quiet=True)
+    cur = agent_current()
+    if not argv or not cur or not given(cur) or lease_lost(cur) or not cur.get("repo"):
+        return refused()
     repo = Path(cur["repo"])
     try:  # 用領單時驗過的清單，快取被擠掉就重裝
-        tools = T.security.prepare_tools(T.HOME, cur["tools"]) if cur.get("tools") is not None else None
+        tools = T.security.prepare_tools(T.HOME, cur["tools"], lambda: check_lease(cur)) if cur.get("tools") is not None else None
+    except (T.LeaseLost, T.Unauthorized):
+        return refused()
     except (OSError, ValueError) as e:
         print(f"tower: 工具沒裝好：{e}", file=sys.stderr)
         return 70
     cmd, outer = T.security.job_command(T.HOME, repo, argv, {}, tools)
+    if lease_lost(cur):  # 重裝工具、組指令時續租程序可能已記 lost 或過了截止時間：不啟動
+        return refused()
     return subprocess.run(cmd, cwd=repo, env=outer).returncode
 
 
@@ -235,17 +295,21 @@ def check_answer(answer, schema: dict) -> str | None:
 
 
 def agent_done(argv: list[str]) -> int:
+    def report_done(message: str, code: int) -> int:
+        if halted(message=message) is None:
+            print(f"tower: {message}。下一步：{again()}。")
+        return code
+
     gave_up = argv[1] if len(argv) == 2 and argv[0] == "--gave-up" else None
     if argv and gave_up is None:
         sys.exit("用法：tower.py done [--gave-up \"原因\"]")
     cur = agent_current()
-    if not cur:
-        print(f"tower: 手上沒有 agent 任務。下一步：{again()}。")
-        return 1
+    if not cur or not given(cur):  # 沒交給過 agent 的票（準備中，或備妥還沒印說明）：不交。沒停單就留給正在備它或下一次的 run，停單由 halted 收掉
+        return report_done("手上沒有 agent 任務", 1)
     base = Path(cur["dir"])
-    if cur.get("lost"):
-        print(f"tower: {cur['id']} 的租約沒了（{cur['lost']}），這張不用交了。下一步：{again()}。")
-        return finish_agent(cur, remember_it=False)
+    if lost := lease_lost(cur):
+        finish_agent(cur, remember_it=False)
+        return unauthorized("key 被撤或過期") if lost == "unauthorized" else report_done(f"{cur['id']} 的租約沒了（{lost}），這張不用交了", 0)
     header = {"task": cur["id"], "kind": cur["kind"], "status": "gave_up" if gave_up else "done", "sha": cur.get("sha"),
               "attempt": cur["attempt"], "host": T.host_id(), "seconds": round(time.time() - float(cur["claimed_at"]), 1),
               "finished_at": T.now().isoformat(timespec="seconds")}
@@ -301,38 +365,45 @@ def agent_done(argv: list[str]) -> int:
     except T.Unauthorized as e:
         return unauthorized(e)
     except T.LeaseLost as e:
-        print(f"tower: {e}，這張不用交了。下一步：{again()}。")
-        return finish_agent(cur, remember_it=False)
+        return report_done(f"{e}，這張不用交了", finish_agent(cur, remember_it=False))
     T.log(f"agent 交了 {cur['id']}（{header['status']}，{len(payload)} bytes）")
-    print(f"tower: {cur['id']} 交了（{header['status']}）。下一步：{again()}。")
-    return finish_agent(cur, remember_it=True)
+    return report_done(f"{cur['id']} 交了（{header['status']}）", finish_agent(cur, remember_it=True))
 
 
-def finish_agent(cur: dict, remember_it: bool) -> int:
+def finish_agent(cur: dict, remember_it: bool, *, count: bool = True) -> int:
     if remember_it:
         T.remember(cur["nonce"])
-    save_current(None)
-    shutil.rmtree(cur["dir"], ignore_errors=True)
-    T.write_status(agent_task=None, agent_done=int((json.loads(T.STATUS.read_text()) if T.STATUS.exists() else {}).get("agent_done", 0)) + 1)
+    if save_current(None, cur):
+        fields = {"agent_done": int(T.read_json(T.STATUS).get("agent_done", 0)) + 1} if count else {}
+        T.write_status(agent_task=None, **fields)
     return 0
 
 
-def print_task(cur: dict) -> int:
-    base = Path(cur["dir"])
-    print(f"tower: 手上有一張 {cur['kind']} 任務 {cur['id']}。")
-    print(f"說明：{base / 'TASK.md'}" + (f"；工作目錄：{cur['repo']}" if cur.get("repo") else ""))
-    print(f"下一步：讀 {base / 'TASK.md'} 照做，做完執行 `{sys.executable} {T.ME} done`，再照它最後一行做。")
-    return 0
+def deliver(cur: dict) -> tuple[dict | None, Exception | None]:
+    """剛領到和重開 run 時手上那張，交給 agent 都走這裡：沒停單、租約有效、已備妥才印說明並記已交付（given），回 (None, None)；否則回 (讀到的狀態, 租約或備妥的問題)。"""
+    with T.STATUS.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_SH)  # 與 write_status 互斥，讀完、印完並記下 given 才放鎖
+        status, error = T.read_json(T.STATUS), lease_error(cur) or (None if prepared(cur) else T.LeaseLost("說明還沒備妥"))
+        if status.get("state") == "halted" or error:
+            return status, error
+        base = Path(cur["dir"])
+        print(f"tower: 手上有一張 {cur['kind']} 任務 {cur['id']}。")
+        print(f"說明：{base / 'TASK.md'}" + (f"；工作目錄：{cur['repo']}" if cur.get("repo") else ""))
+        print(f"下一步：讀 {base / 'TASK.md'} 照做，做完執行 `{sys.executable} {T.ME} done`，再照它最後一行做。", flush=True)
+        save_current({"given": True}, cur)  # 放掉 status.lock 前記已交付（鎖序 status.lock → current.lock，save_current 不碰 status.lock），免得停單寫入後 beat 把剛印出的票當未交付收掉
+    return None, None
 
 
 def in_hand() -> int | None:
-    """手上有 agent 任務就印說明（結束碼 0）；租約沒了的那張收掉。沒有回 None。"""
-    cur = agent_current()
-    if cur and not cur.get("lost"):
-        return print_task(cur)
-    if cur:
-        finish_agent(cur, remember_it=False)
-    return None
+    """重開的 run 看手上那張：能交付就印說明（0）。沒備妥（準備到一半被切斷）或租約沒了、過了截止時間的收掉，key 失效回 3；停單回 2，交付過、租約有效的票留給 done，沒交付過的由 halted 收掉。其餘回 None。"""
+    if not (cur := agent_current()):
+        return halted()
+    status, error = deliver(cur)
+    if status is None:
+        return 0
+    if error:  # 放掉 status.lock 才動 current.lock；只收仍屬這份租約的票，沒交出去過的不算做完
+        finish_agent(cur, remember_it=False, count=given(cur))
+    return unauthorized(error) if isinstance(error, T.Unauthorized) else halted(status)
 
 
 def unauthorized(error: object) -> int:
@@ -344,92 +415,112 @@ def unauthorized(error: object) -> int:
 def ask(quiet: bool = False) -> tuple[int | None, float]:
     """問一次 agent 任務：領到就印說明，key 被撤、喊停也回 (結束碼, 0)；沒有回 (None, 幾秒後再問)。quiet：拒收、出錯只記 log。"""
     try:
-        got = claim_agent()
+        got: dict[str, Any] = claim_agent()
     except T.Unauthorized as e:
         return unauthorized(e), 0
     except (OSError, subprocess.SubprocessError, ValueError, KeyError) as e:
         got = {"task": None, "stop": False, "wait": 120, "did": f"領 agent 任務出錯：{e}"}
+    if cur := got.get("task"):
+        status, error = deliver(cur)  # 備好之後續租程序才記 lost、或過了截止時間的，也不交付
+        if status is None:
+            return 0, 0
+        if status.get("state") == "halted":
+            got = {"halted": status}  # 還沒交給 agent：下面的 halted 停止續租並收掉
+        else:
+            finish_agent(cur, remember_it=False, count=False)  # 放掉 status.lock 才動 current.lock；只收仍屬這份租約的票
+            if isinstance(error, T.Unauthorized):
+                return unauthorized(error), 0
+            got = {"task": None, "stop": False, "wait": 0, "did": f"{cur['id']} 放棄：{error}"}
+    if status := got.get("halted"):
+        return halted(status), 0
     if got["did"]:
         T.log(got["did"]) if quiet else print(got["did"], flush=True)
-    if got["task"]:
-        return print_task(got["task"]), 0
     if got["stop"]:
+        time.sleep(5)  # 背景剛領到原生單時這台就排定關機，兩邊幾乎同時收到回覆：等它記下 working
+        if T.read_json(T.STATUS).get("state") == "working":  # 前景先結束，Grok 幾分鐘內就收走 VM，背景那張會做到一半不見
+            return None, 30
         print(ENDED)
         return 0, 0
     return None, max(15, min(float(got["wait"] or 60), 300))
 
 
-def watch() -> int:
-    print(f"tower: 看進度最多 {WATCH_SECONDS // 60} 分鐘（指令工具的 timeout 請設 10 分鐘；被提早切斷也沒關係，背景照做）", flush=True)
-    deadline, last, ask_at = time.monotonic() + WATCH_SECONDS, None, 0.0
-    while time.monotonic() < deadline:
-        if time.monotonic() >= ask_at:
-            code, wait = ask()
-            if code is not None:
-                return code
-            ask_at = time.monotonic() + wait
-        status = T.read_json(T.STATUS)
-        line = f"{status.get('state')}｜做完 {status.get('done', 0)} 張｜目前 {status.get('task') or '-'}｜上一張 {status.get('last') or '-'}"
-        if line != last:
-            print(f"{T.now().astimezone().strftime('%H:%M:%S')} {line}", flush=True)
-            if status.get("state") == "error":
-                print(f"（錯誤：{status.get('error')}；loop 會自己重試）", flush=True)
-            last = line
-        if status.get("state") == "unauthorized":
-            return unauthorized(status.get("error"))
-        if status.get("stopped"):
-            print(ENDED)
-            return 0
-        time.sleep(15)
-    print(f"下一步：{again()}。")
-    return 0
+def halted(known: dict | None = None, *, message: str = "", quiet: bool = False) -> int | None:
+    """停單的共同出口：手上那張還沒交給 agent（準備到一半被切斷，或備妥還沒印說明）就收掉、不再續租，只收仍屬同一份租約的；交付過的留著，租約有效仍可 done。
+    兩種 run 都印原因並回 2。done 先印交件結果，沿用自己的結束碼。quiet 給續租程序和 task-exec，只收票不印。不在 status.lock 裡叫：收票要動 current.lock。"""
+    status = T.read_json(T.STATUS) if known is None else known
+    if status.get("state") != "halted":
+        return None
+    if (cur := agent_current()) and not given(cur):
+        T.log(f"背景 loop 已停單，{cur['id']} 還沒交給 agent，不再續租")
+        finish_agent(cur, remember_it=False, count=False)
+    if message:
+        print(f"tower: {message}。")
+    quiet or print(f"tower: {status.get('error')}；背景 loop 已停單，不會自己重試，原因看 {T.LOG}。{STOP_RUN}")
+    return 2
 
 
 def start(minutes: float | None) -> int:
-    mine = {p: T.code_hash(p) for p in (T.ME, T.ME.with_name("tower_agent.py"), T.ME.with_name("tower_security.py")) if p.exists()} if minutes is not None else None
-    resume = os.environ.pop(RUN_RESUME, None) if minutes is not None else None
-    return hold(minutes, mine, resume) if ensure_loop(quiet=minutes is not None) else 1
-
-
-def hold(minutes: float | None, mine: dict[Path, str] | None = None, resume: str | None = None) -> int:
+    if (code := halted()) is not None:
+        return code
+    T.HOME.mkdir(parents=True, exist_ok=True)
     with (T.HOME / "run.lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:  # 同時兩個會各領一張 agent 任務，後一張蓋掉前一張
             print("tower: 已經有一個 run 或 run --loop 在等工作，讓原指令繼續，這一輪可以結束。")
             return 0
-        if (code := in_hand()) is not None:
+        mine = {p: T.code_hash(p) for p in (T.ME, T.ME.with_name("tower_agent.py"), T.ME.with_name("tower_security.py")) if p.exists()} if minutes is not None else {}
+        resume = os.environ.pop(RUN_RESUME, None) if minutes is not None else None
+        if not ensure_loop(quiet=minutes is not None):
+            return 1
+        if (code := in_hand()) is not None:  # 剛開的背景 loop 也可能馬上停單：和交付在同一個 status.lock 裡看
             return code
-        return watch() if minutes is None else wait_work(minutes, mine or {}, resume)
+        return wait_work(minutes, mine, resume)
 
 
-def wait_work(minutes: float, mine: dict[Path, str], resume: str | None) -> int:
-    began, until, minutes = json.loads(resume) if resume else (T.read_json(T.STATUS).get("done", 0), time.time() + minutes * 60, minutes)
-    deadline, ask_at = time.monotonic() + until - time.time(), 0.0  # until 用系統時間跨 execv：macOS 的 Python 3.9 每個程序的 monotonic 各自從 0 起算
+def wait_work(minutes: float | None, mine: dict[Path, str], resume: str | None) -> int:
+    watching, last, ask_at = minutes is None, None, 0.0
+    if minutes is None:
+        print(f"tower: 看進度最多 {WATCH_SECONDS // 60} 分鐘（指令工具的 timeout 請設 10 分鐘；被提早切斷也沒關係，背景照做）", flush=True)
+        deadline = time.monotonic() + WATCH_SECONDS
+    else:
+        began, until, minutes = json.loads(resume) if resume else (T.read_json(T.STATUS).get("done", 0), time.time() + minutes * 60, minutes)
+        deadline = time.monotonic() + until - time.time()  # until 用系統時間跨 execv：macOS 的 Python 3.9 每個程序的 monotonic 各自從 0 起算
     while True:
         status = T.read_json(T.STATUS)
-        if status.get("state") == "unauthorized":
-            return unauthorized(status.get("error"))
+        state, error = status.get("state"), status.get("error")
+        if state == "unauthorized":
+            return unauthorized(error)
+        if (code := halted(status)) is not None:
+            return code
         if status.get("stopped"):
             print(ENDED)
             return 0
+        note = f"錯誤：{error}；loop 會自己重試" if state == "error" else ""
         if (now := time.monotonic()) >= deadline:
             break
+        if watching:
+            line = f"{state}｜做完 {status.get('done', 0)} 張｜目前 {status.get('task') or '-'}｜上一張 {status.get('last') or '-'}" + (f"\n（{note}）" if note else "")
+            if line != last:
+                print(f"{T.now().astimezone().strftime('%H:%M:%S')} {line}", flush=True)
+                last = line
         if now >= ask_at:
             if any(T.code_hash(path) != digest for path, digest in mine.items()):
                 T.log("換成新版，重開 run --loop")
                 os.environ[RUN_RESUME] = json.dumps((began, until, minutes))
                 os.execv(sys.executable, [sys.executable, str(T.ME), "run", "--loop", "--minutes", f"{(deadline - now) / 60:.12f}"])
-            code, wait = ask(quiet=True)
+            code, wait = ask(quiet=not watching)
             if code is not None:
                 return code
             ask_at = time.monotonic() + wait
         time.sleep(min(15, max(0, deadline - time.monotonic())))
-        if not T.read_json(T.STATUS).get("stopped") and not ensure_loop(quiet=True):  # 喊停、401 時 loop 自己結束，不重開
+        if not watching and not T.read_json(T.STATUS).get("stopped") and not ensure_loop(quiet=True):
             return 1
+    if minutes is None:
+        print(f"下一步：{again()}。")
+        return 0
     done = int(status.get("done", 0))
-    error = f"｜錯誤（會自己重試）：{str(status.get('error'))[:120]}" if status.get("state") == "error" else ""
-    print(f"tower: {minutes:g} 分鐘內做完 {done - int(began)} 張（共 {done}）｜{status.get('state')}｜目前 {status.get('task') or '-'}{error}")
+    print(f"tower: {minutes:g} 分鐘內做完 {done - int(began)} 張（共 {done}）｜{state}｜目前 {status.get('task') or '-'}" + (f"｜{note}" if note else ""))
     print(f"下一步：{again()}。中間不用說話、不用問人。")
     return 0
 
@@ -500,7 +591,7 @@ def child_token(args: list[str], report: bool = False) -> int:
 
 def self_update() -> list[str]:
     """GET /update.json：Mini 部署時用簽任務的同一把 Ed25519 簽的各檔 SHA-256。驗簽、對象是這個 Tower、簽發時間不倒退，
-    再逐檔下載、比 SHA-256，全部對才換（原子取代）。這台沒裝的檔（例如 --no-report 沒有 report.py）不裝。
+    再逐檔下載、比 SHA-256，全部對才換（原子取代）。已知檔缺少時只補裝 tower_security.py 和 tower_desktop.py。
     清單裡這版不認得的檔名（新版多的模組）：簽章與雜湊一樣要對，裝在 tower.py 旁、最先裝（新版程式要 import）。回傳換了哪些檔。"""
     update = signed_update()
     if update is None:
@@ -517,7 +608,7 @@ def self_update() -> list[str]:
     try:
         for dest in targets:
             name = dest.name
-            if name not in files or (not dest.exists() and name != "tower_security.py" and name in known):
+            if name not in files or (not dest.exists() and name in known and name not in ("tower_security.py", "tower_desktop.py")):
                 continue
             if dest.exists() and hashlib.sha256(dest.read_bytes()).hexdigest() == files[name]:
                 continue
@@ -539,20 +630,22 @@ def self_update() -> list[str]:
 
 
 def stale_loop() -> int | None:
-    """背景 loop 還在跑舊版程式（status 的 code 和磁碟上的 tower.py 不同）、而且手上沒任務：回傳它的 pid，否則 None。"""
+    """背景 loop 還跑舊版、沒任務、沒在復原或通報停單，回它的 pid。"""
     try:
-        status = json.loads(T.STATUS.read_text())
-        pid = int(status.get("pid") or 0)
-    except (OSError, ValueError, TypeError):
+        status = T.read_json(T.STATUS)
+        old = status.get("code") != T.code_hash() and status.get("state") not in ("working", "halted") and not T.security.desktop_unsettled()
+        return (status.get("pid") or None) if old else None
+    except OSError:
         return None
-    if pid <= 1 or pid == os.getpid() or status.get("code") == T.code_hash() or status.get("state") == "working":
-        return None
-    try:  # 每列「pid 命令列」，只認 pid 開頭的那列（沒有 /proc 的 macOS 問 ps）
-        rows = ([f"{pid} " + Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")] if Path("/proc").is_dir()
-                else subprocess.run(["ps", "-o", "pid=,command=", "-p", str(pid)], capture_output=True, text=True, timeout=10).stdout.splitlines())
-    except (OSError, subprocess.SubprocessError):
-        return None
-    return pid if any(row.split()[:1] == [str(pid)] and str(T.ME) in row and row.rstrip().endswith(" loop") for row in rows) else None
+
+
+def hand_over(pid: int) -> None:
+    """請舊版 loop 換版只留話（retire）：啟動時記了 handoff 的在兩張之間自己重開成新版，在途的領單由它處理完。
+    沒記 handoff 的（2.12.25 以前）不看留話，前景也不收掉它：閒置的狀態看不出它有沒有在途的領單。它靠自己的自動更新換版，或由維運照常停掉重開。"""
+    status = T.read_json(T.STATUS)
+    if status.get("handoff") == pid != status.get("retire"):
+        T.log(f"請舊版 loop（pid {pid}）在兩張之間換成新版")
+        T.write_status(retire=pid)
 
 
 def installed() -> bool:
@@ -588,43 +681,60 @@ class Chores(threading.Thread):
 
     def run(self) -> None:
         while not self.done.is_set():
-            try:
-                if not os.environ.get("TOWER_NO_UPDATE") and set(self_update()) - {"report.py", "release.py"}:
-                    self.restart.set()
-            except (OSError, subprocess.SubprocessError, ValueError) as e:
-                T.log(f"更新檢查失敗：{e}")
-            except T.Unauthorized:
-                pass  # loop 領任務時會看到 401 並停下
+            if updated():
+                self.restart.set()
             T.with_suppress(report_now)
             self.pause()
 
 
-def start_chores() -> threading.Event:
+def updated() -> bool:
+    """准更新的安裝版照 Mini 簽的清單換檔（self_update）。loop 載入的模組換了回 True，loop 該重開成新版。"""
+    try:
+        return installed() and not os.environ.get("TOWER_NO_UPDATE") and bool(set(self_update()) - {"report.py", "release.py"})
+    except (OSError, subprocess.SubprocessError, ValueError) as e:
+        T.log(f"更新檢查失敗：{e}")
+    except T.Unauthorized:
+        pass  # loop 領任務時會看到 401 並停下
+    return False
+
+
+def start_chores(single: bool = False) -> threading.Event:
     """tower.py loop 開始時叫：install.sh 裝的那份才開 Chores。回傳的 Event 在程式換成新版、loop 該重開時設。"""
+    enter_account()
     chores = Chores()
-    if installed():
+    if installed() and not single:
         chores.start()
     return chores.restart
 
 
+def reopen(lock) -> None:
+    """loop 重開成新版。鎖的 fd 不會傳下去，新的程序自己再拿。"""
+    T.log("換成新版，重開 loop")
+    lock.close()
+    os.execv(sys.executable, [sys.executable, str(T.ME), "loop"])
+
+
+def recover_desktop() -> str:
+    if T.security.disposable_mac() is None:  # 記號在但查不到 VM 身分：共享、登入狀態和密碼都不動，回原因讓 loop 停單，查得到後重啟的 loop 才復原
+        return "查不到這台是不是一次性雲端 Mac（kern.hv_vmm_present），確認前不動桌面"
+    try:
+        user = T.security.checked_job_user(T.security.JOB_USER_NAME)
+        with desktop_module().desktop(user, open_desktop=False):
+            T.log("領單前收掉了上次沒收完的桌面")
+    except (T.Rejected, ImportError, OSError, subprocess.SubprocessError, ValueError, KeyError) as e:
+        return str(e) or type(e).__name__
+    return ""
+
+
 def ensure_loop(quiet: bool = False) -> bool:
-    """背景 loop 沒在跑就開一個（新 session，agent 的指令被砍也不會跟著死）。啟動就失敗回 False。"""
-    T.HOME.mkdir(parents=True, exist_ok=True)
-    if installed() and not os.environ.get("TOWER_NO_UPDATE") and (pid := stale_loop()):  # 舊版 loop（例如更新前開的）不會自己換：收掉、下面開新版的
-        quiet or print("tower: 背景 loop 還是舊版，重開成新版")
-        T.log(f"收掉舊版 loop（pid {pid}）")
-        T.with_suppress(lambda: os.kill(pid, signal.SIGTERM))
-        for _ in range(20):  # 等它真的結束、放掉 loop.lock
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
-                break
-            except OSError:
-                pass
-            time.sleep(0.5)
+    """背景 loop 沒在跑就開一個（新 session，agent 的指令被砍也不會跟著死）。啟動就失敗回 False，復原停單由呼叫端照 status 結束。"""
+    if installed() and not os.environ.get("TOWER_NO_UPDATE") and (pid := stale_loop()):
+        hand_over(pid)  # 舊版 loop（例如更新前開的）：只留話請它在兩張之間換版，不收掉
     lock, proc = (T.HOME / "loop.lock").open("a"), None
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if T.read_json(T.STATUS).get("state") == "halted":
+            return True
         fcntl.flock(lock, fcntl.LOCK_UN)
         with (T.HOME / "loop.out").open("a") as out:
             proc = subprocess.Popen([sys.executable, str(T.ME), "loop"], stdin=subprocess.DEVNULL, stdout=out, stderr=out, start_new_session=True)
@@ -635,8 +745,10 @@ def ensure_loop(quiet: bool = False) -> bool:
     finally:
         lock.close()
     if proc is not None and proc.poll() not in (None, 0, 3):  # 0 是喊停或別的 loop 搶鎖、3 是 401，都往下看 status
-        print(f"tower: 背景 loop 啟動失敗（結束碼 {proc.returncode}），看 {T.HOME / 'loop.out'}", file=sys.stderr)
-        return False
+        status = T.read_json(T.STATUS)
+        if status.get("pid") != proc.pid or status.get("state") != "halted":  # 這次開的 loop 自己記下的復原停單也往下看 status，其他失敗只印在 loop.out
+            print(f"tower: 背景 loop 啟動失敗（結束碼 {proc.returncode}），看 {T.HOME / 'loop.out'}", file=sys.stderr)
+            return False
     return True
 
 
@@ -655,18 +767,17 @@ def developer_dir(env: dict) -> str:
 
 
 class SimPool:
-    """一次性雲端 Mac 沒單可領時，在背景備好模擬器：base 開過一次機、寫好偏好再關機，ready 是從 base 複製、已開好的那台。
-    模擬器任務拿走 ready（或當場複製 base），用完照樣刪掉，base 不給任務用。備不成就刪掉，任務照舊建全新的。"""
+    """一次性雲端 Mac 閒置時預備模擬器。任務拿走已開機的 ready 或複製已關機的 base，失敗就新建。
+    自建帳號的預備、取用及清理共用 desktop.lock 是我們加的，不是 Asoul 說的。避免預備依名稱刪掉任務正在用的 tower-ready，或任務收尾掃掉預備程序。"""
 
     def __init__(self) -> None:
         self.worker: threading.Thread | None = None
         self.wanted = threading.Event()
         self.key: tuple | None = None
         self.base = self.ready = ""
-        self.broken = False
+        self.broken = self.swept = False
 
     def prepare(self) -> threading.Thread | None:
-        """領不到任務時叫。已備好、正在備、備壞過或不是有任務帳號的一次性 Mac 就不做。"""
         if self.ready or self.broken or T.PLATFORM != "macos" or (self.worker and self.worker.is_alive()):
             return None
         self.wanted.clear()
@@ -675,39 +786,58 @@ class SimPool:
         return self.worker
 
     def _prepare(self) -> None:
-        try:
-            if not T.security.disposable_mac() or not T.security.native_user():
-                self.broken = True
-                return
-            if not self.base:
-                devices = json.loads(T.simctl("list", "devices", "-j"))["devices"]
-                if self.wanted.is_set():  # 列清單時已經有任務開始建機
+        with ExitStack() as stack:  # 鎖留到 _drop 記完、收完才放：等鎖的任務之後才收尾，這次預備的失敗不會被那次清理算成可再試
+            try:
+                if not T.security.disposable_mac() or not T.security.native_user():
+                    self.broken = True
                     return
-                for d in (d for group in devices.values() for d in group if d.get("name") in ("tower-base", "tower-ready")):
-                    T.remove(d["udid"], {})
-                device, runtime = T.pick_simulator(None, {})
-                self.key = (device, runtime, developer_dir({}))
-                self.base = T.boot(create("tower-base", device, runtime, {}), {})
-                settle(self.wanted)
-                T.simctl("shutdown", self.base)
-            if not self.wanted.is_set():
-                self.ready = T.boot(T.simctl("clone", self.base, "tower-ready").strip(), {})
-                T.log("模擬器先備好了")
-        except (OSError, subprocess.SubprocessError, ValueError, KeyError) as e:
-            self._drop(e)
+                if not os.environ.get("TOWER_JOB_USER") and not T.security.desktop_lock(stack, OSError, lambda: None, wait=False):
+                    return  # 鎖忙：同台有任務、復原或別的安裝在預備，讓它先，下次閒著再試
+            except (OSError, subprocess.SubprocessError, ValueError, KeyError) as e:
+                self.broken = True
+                T.log(f"模擬器無法開始預備：{e}")
+                return
+            self.swept = False
+            try:
+                if not self.base:
+                    devices = json.loads(T.simctl("list", "devices", "-j"))["devices"]
+                    for d in (d for group in devices.values() for d in group if d.get("name") in ("tower-base", "tower-ready")):
+                        if self.wanted.is_set():
+                            return
+                        T.remove(d["udid"], {})
+                    device, runtime = T.pick_simulator(None, {})
+                    self.key = (device, runtime, developer_dir({}))
+                    if self.wanted.is_set():  # 清舊機或選機型時領到任務，讓它使用模擬器
+                        return
+                    self.base = T.boot(create("tower-base", device, runtime, {}), {})
+                    settle(self.wanted)
+                    T.simctl("shutdown", self.base)
+                if not self.wanted.is_set():
+                    self.ready = T.boot(T.simctl("clone", self.base, "tower-ready").strip(), {})
+                    T.log("模擬器先備好了")
+            except (OSError, subprocess.SubprocessError, ValueError, KeyError) as e:
+                self._drop(e)
 
     def _drop(self, error: Exception) -> None:
         T.log(f"模擬器預備失敗，任務照舊當場建：{error}")
-        self.broken = True
+        self.broken = self.broken or not self.swept  # 備好後被任務收尾收掉程序才取用失敗，不算備壞，下次閒著再備
         for udid in filter(None, (self.ready, self.base)):
             T.remove(udid, {})
         self.base = self.ready = ""
 
+    def discard(self) -> bool:
+        """任務帳號要重置，備好的模擬器會跟著家目錄刪掉：叫還在備的停手，停了才歸零、回 True。下次閒著從頭再備。"""
+        self.wanted.set()
+        if self.worker:
+            self.worker.join(5)
+            if self.worker.is_alive():
+                return False
+        self.base = self.ready = ""
+        self.broken = False
+        return True
+
     def take(self, name: str, device: str, runtime: str, env: dict) -> tuple[str, str]:
-        """只有領單的 loop 會叫 prepare 和 take。背景還在備就直接新建，不等它開機。"""
-        if self.worker and self.worker.is_alive():
-            self.wanted.set()
-        elif self.base:
+        if self.base and not (self.worker and self.worker.is_alive()):  # once 已通知預備讓開，手動帳號不等預備
             try:
                 if self.key == (device, runtime, developer_dir(env)):
                     if not self.ready:
@@ -733,10 +863,15 @@ def create(name: str, device: str, runtime: str, env: dict) -> str:
         for file, values in SIM_PREFS.items():
             steps = [["-create", "binary1"]] if file == "com.apple.Accessibility.plist" else []  # 新建的只有 .GlobalPreferences
             for args in [*steps, *(["-replace", key, "-json", value] for key, value in values.items())]:
+                (check := getattr(T.TASK, "check", lambda: None))()  # 任務的租約或隔離已知失效：不再用任務帳號開程序
                 cmd, outer = T.security.native_command(user, ["/usr/bin/plutil", *args, str(prefs / file)], {})
+                check()
                 subprocess.run(cmd, capture_output=True, text=True, timeout=30, env=outer, check=True)
     except (OSError, subprocess.SubprocessError) as e:
         T.log(f"模擬器偏好沒先寫好，由任務補寫：{e}")
+    except (T.LeaseLost, T.Unauthorized):  # 失效就不開機了：剛建的這台不留
+        T.remove(udid, env)
+        raise
     return udid
 
 
@@ -745,3 +880,22 @@ def settle(hurry: threading.Event) -> None:
     end = time.monotonic() + SETTLE_SECONDS
     while not hurry.wait(5) and time.monotonic() < end and os.getloadavg()[0] > (os.cpu_count() or 1):
         pass
+
+
+def desktop_module():
+    import tower_desktop
+    tower_desktop.T = T
+    return tower_desktop
+
+
+def enter_account() -> None:
+    """loop 啟動時：上一個 runner 可能被強制結束，它的任務還用同一個帳號在跑。收不掉就留記號，領單前會看到。
+    和任務收尾走同一套：拿得到 desktop.lock 才重置。各安裝的模擬器預備也獨占這把鎖（SimPool），拿到時它們都已停手。"""
+    if (user := T.security.desktop_user(T.ME)) is None:
+        return
+    try:
+        with ExitStack() as stack:
+            if T.security.desktop_lock(stack, OSError, lambda: None, wait=False) and not T.security.DESKTOP_ACTIVE.exists():
+                stack.enter_context(desktop_module().session(user, "ordinary"))
+    except (T.Rejected, OSError, subprocess.SubprocessError, ValueError) as e:
+        T.log(f"啟動時沒收乾淨任務帳號：{e}")

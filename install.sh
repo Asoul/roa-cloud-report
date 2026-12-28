@@ -1,7 +1,7 @@
 #!/bin/sh
 # 在雲端環境裝 Roa Tower 的程式：Setup script 貼一行（installer、report.py、tower.py、tower_agent.py 都由 Tower Worker 發，不從 GitHub 拿）
 #   curl -fsSL <Tower 網址>/install.sh -o ~/roa-install.sh（核對 SHA-256 和貼的那句話一樣）; sh ~/roa-install.sh <Tower 網址> [--no-report]
-# 裝 age、openssl（Linux 用 apt、Mac 用 Homebrew 的 openssl@3，缺才裝）；下載 tower.py、tower_agent.py、tower_security.py、release.py 到 ~/.roa-tower/（領任務的循環、agent 任務、發版）；有 Claude Code 時再下載 report.py 到
+# 裝 age、openssl（Linux 用 apt、Mac 用 Homebrew 的 openssl@3，缺才裝）；下載 tower.py、tower_agent.py、tower_desktop.py、tower_security.py、release.py 到 ~/.roa-tower/（領任務的循環、agent 任務、發版）；有 Claude Code 時再下載 report.py 到
 # ~/.claude/cloud-inbox/、把 Stop／SessionEnd hook 寫進 ~/.claude/settings.json（回報用量；--no-report 不裝）。兩處都記下網址。
 # 任何一步失敗都只印出來、照樣結束碼 0：setup script 失敗會讓 session 開不起來，回報和派工不能拖垮工作。
 set -u
@@ -16,9 +16,10 @@ TOWER="$HOME/.roa-tower"
 PINS='
 release.py abbf656b6e40a6a82bcaf913d1c5f0a182e3ff50feba2765c2c0004de4aa0a94
 report.py c184466d71c3fb92b9aeccab0bab20c0cce848347e0850f3a03b0bb00c801c3b
-tower.py 1bbf07040d8311861a430078ce7bfaeda29f7d7b63adede402742d3bf0276ab1
-tower_agent.py edbe8cb5bd48b5ab2a0b4048e3b7387df439b1dbe036b52eb87b62bdfaa8e885
-tower_security.py 672fb3d1f4ae074a22dfddc50b4828102813420bbd8c686668d3ae788abce926
+tower.py 0c349db85f41364b0eb06326e4241641645cefa338a550ae520b0afdd0c343cf
+tower_agent.py d9deb829fe5f099d0f357a662d75c4e204d337230c5dba156557f88d4810bacd
+tower_desktop.py dceea0009f94fdb36b74ed5b7fa08795d2a2321fc6a468fa161f452291f7d8f2
+tower_security.py 978f8e17c0cec0e9f68358d81eec8108f6f04bf7ee86fd1675411e69f4730a22
 '
 
 sha256() {
@@ -67,7 +68,7 @@ main() {
     echo "roa-tower: 這個目錄已有其他站的 key，請使用獨立 HOME 安裝其他 Tower"
     return 1
   fi
-  fetch tower_security.py "$TOWER/tower_security.py" || return 1
+  fetch tower_security.py "$TOWER/tower_security.py" && fetch tower_desktop.py "$TOWER/tower_desktop.py" || return 1
   fetch tower_agent.py "$TOWER/tower_agent.py" && fetch release.py "$TOWER/release.py" && fetch tower.py "$TOWER/tower.py" || return 1  # tower.py 後換：新的要用 tower_agent.py、release.py
   printf '%s\n' "$URL" > "$TOWER/url"
   echo "roa-tower: tower.py 裝好了（$TOWER/tower.py）"

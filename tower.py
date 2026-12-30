@@ -143,7 +143,7 @@ def call(method: str, path: str, body: bytes | None = None, lease: str | None = 
             config += [f"data-binary = {curl_quote('@' + fh.name)}", 'header = "Content-Type: application/octet-stream"']
         if out:
             overhead = 2 * (os.statvfs(out.parent).f_frsize or 4096)
-            limit = min(MAX_DOWNLOAD, unpack.room(out.parent, overhead + 1) - overhead)
+            limit = min(MAX_DOWNLOAD, unpack.room(out.parent, overhead + 1) - overhead) if lease else MAX_DOWNLOAD  # 只有帶租約的任務快照扣磁碟保留量；更新模組和發版回覆照舊只看每檔上限，磁碟緊時也換得了版
             config += [f"output = {curl_quote(str(out))}", f"max-filesize = {limit}"]
         cmd = ["curl", "-q", "--proto", "=https", "-sS", "--max-time", str(timeout), "-w", "\n%{http_code}", "-K", "-"]
         done = subprocess.run(unpack.limited_download(cmd, limit) if out else cmd,

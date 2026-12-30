@@ -210,11 +210,17 @@ def problems(entries: list[tuple[str, int]], read) -> list[str]:
 
 def source_files(root: Path, dist: Path) -> list[Path]:
     """git repo 照 git ls-files（含沒追蹤、沒被 .gitignore 的）；不是 git repo 就走目錄、略過 SKIP_DIRS。"""
-    try:
-        listed = subprocess.run(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"], cwd=root, check=True,
-                                capture_output=True, timeout=60).stdout.decode().split("\0")
-        files = [root / p for p in listed if p]
-    except (OSError, subprocess.SubprocessError):
+    if any(os.path.lexists(base / ".git") for base in (root, *root.parents)):
+        try:
+            listed = subprocess.run(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"], cwd=root, check=True,
+                                    capture_output=True, timeout=60).stdout.decode().split("\0")
+            files = [root / p for p in listed if p]
+        except (OSError, subprocess.SubprocessError) as error:
+            stderr = getattr(error, "stderr", None) or b""
+            detail = stderr.decode(errors="replace").strip()[:200]
+            message = "tower: git ls-files 失敗，停止打包"
+            raise SystemExit(f"{message}：{detail}" if detail else message) from None
+    else:
         files = []
         for d, dirs, names in os.walk(root):
             dirs[:] = [x for x in dirs if x not in SKIP_DIRS]
@@ -372,16 +378,6 @@ def send_media(tower, args: list[str]) -> int:
     return 0
 
 
-def verify_sig(tower, message: bytes, sig: bytes) -> bool:
-    with tempfile.TemporaryDirectory(dir=tower.HOME) as tmp:
-        Path(tmp, "key.pem").write_text(tower.MINI_SIGNING_KEY)
-        Path(tmp, "msg").write_bytes(message)
-        Path(tmp, "sig").write_bytes(sig)
-        done = subprocess.run([tower.OPENSSL, "pkeyutl", "-verify", "-pubin", "-inkey", "key.pem", "-rawin", "-in", "msg", "-sigfile", "sig"],
-                              cwd=tmp, capture_output=True, timeout=30)
-    return done.returncode == 0
-
-
 def open_notice(tower, path: Path) -> dict:
     """解開、驗簽一則回覆；不對丟 ValueError。"""
     done = subprocess.run(["age", "-d", "-i", str(tower.HOME / "reply.key"), str(path)], capture_output=True, timeout=60)
@@ -389,7 +385,7 @@ def open_notice(tower, path: Path) -> dict:
         raise ValueError("解不開（不是給這台的）")
     data = json.loads(done.stdout)
     notice, sig = data["notice"], base64.b64decode(data["sig"], validate=True)
-    if not isinstance(notice, dict) or not verify_sig(tower, tower.canonical(notice), sig):
+    if not isinstance(notice, dict) or not tower.signed_by_mini(tower.canonical(notice), sig):
         raise ValueError("Mini 的簽章不對，不採信")
     if notice.get("to") != tower.host_id():
         raise ValueError("收件的不是這台")
@@ -411,31 +407,60 @@ def replies(tower, args: list[str]) -> int:
     if not (tower.HOME / "reply.key").exists():
         print("tower: 這台還沒發過版或送過影片，沒有回覆金鑰，也就沒有回覆。")
         return 0
-    deadline, got = time.monotonic() + wait, 0
+    deadline, got = time.monotonic() + wait, set()
     keep = tower.HOME / "replies"
+    undecoded_suffix = ".undecoded.age"
+    unreadable = (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError)
+
+    def save_notice(notice_id: str, notice: dict) -> None:
+        keep.mkdir(parents=True, exist_ok=True)
+        (keep / (notice_id + ".json")).write_text(json.dumps(notice, ensure_ascii=False, indent=1))
+        print(show(notice), end="\n\n")
+        got.add(notice_id)
+
+    for saved in sorted(keep.glob("*" + undecoded_suffix)):
+        try:
+            notice = open_notice(tower, saved)
+        except unreadable:
+            continue
+        save_notice(saved.name.removesuffix(undecoded_suffix), notice)
+        saved.unlink(missing_ok=True)
+
     while True:
         code, reply = tower.call_json("GET", f"/v1/notices?host={tower.host_id()}")
         if code != 200:
             print(f"tower: 讀不到回覆 HTTP {code} {reply}", file=sys.stderr)
             return 1
         for item in reply.get("items") or []:
+            url = "/v1/notices/" + item["id"]
+            notice_id = item["id"].rsplit("/", 1)[-1]
+            if notice_id in got:
+                tower.call("DELETE", url)
+                continue
             with tempfile.TemporaryDirectory(dir=tower.HOME) as tmp:
                 path = Path(tmp, "notice.age")
-                code, _ = tower.call("GET", "/v1/notices/" + item["id"], out=path)
+                code, _ = tower.call("GET", url, out=path)
                 if code != 200:
                     print(f"tower: 下載回覆失敗 HTTP {code}，保留等下次重試", file=sys.stderr)
                     continue
                 try:
                     notice = open_notice(tower, path)
-                except (ValueError, KeyError, TypeError) as e:
-                    print(f"tower: 略過一則回覆（{e}）")
+                except unreadable as e:
+                    saved = keep / (notice_id + undecoded_suffix)
+                    try:
+                        keep.mkdir(parents=True, exist_ok=True)
+                        if not saved.exists():
+                            path.replace(saved)
+                            print(f"tower: 無法讀取回覆（{e}），原檔已保留在 {saved}")
+                        elif saved.read_bytes() != path.read_bytes():
+                            continue
+                    except OSError as err:
+                        print(f"tower: 無法保存回覆（{err}），保留在伺服器", file=sys.stderr)
+                        continue
                     notice = None
             if notice:
-                keep.mkdir(parents=True, exist_ok=True)
-                (keep / (item["id"].rsplit("/", 1)[-1] + ".json")).write_text(json.dumps(notice, ensure_ascii=False, indent=1))
-                print(show(notice), end="\n\n")
-                got += 1
-            tower.call("DELETE", "/v1/notices/" + item["id"])
+                save_notice(notice_id, notice)
+            tower.call("DELETE", url)
         if got or time.monotonic() >= deadline:
             break
         time.sleep(30)

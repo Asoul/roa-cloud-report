@@ -288,16 +288,35 @@ def install() -> int:
     settings_path = Path.home() / ".claude/settings.json"
     try:
         settings = json.loads(settings_path.read_text())
-    except (OSError, ValueError):
+        if not isinstance(settings, dict):
+            raise ValueError("最外層必須是 JSON 物件")
+    except FileNotFoundError:
+        if settings_path.is_symlink():
+            print(f"設定檔連結失效，未修改 {settings_path}", file=sys.stderr)
+            return 1
         settings = {}
+    except (OSError, ValueError) as e:
+        print(f"無法讀取設定檔，未修改 {settings_path}（{e}）", file=sys.stderr)
+        return 1
     command = f"{sys.executable} {Path(__file__).resolve()} hook"
     hooks = settings.setdefault("hooks", {})
     for event in ("Stop", "SessionEnd"):
         groups = hooks.setdefault(event, [])
         if not any(h.get("command") == command for g in groups for h in g.get("hooks", [])):
             groups.append({"hooks": [{"type": "command", "command": command, "timeout": 10}]})
-    settings_path.parent.mkdir(parents=True, exist_ok=True)
-    settings_path.write_text(json.dumps(settings, indent=2) + "\n")
+    try:
+        settings_path.parent.mkdir(parents=True, exist_ok=True)
+        target = settings_path.resolve()
+        staged = tempfile.NamedTemporaryFile(mode="w", dir=target.parent, delete=False)
+        try:
+            with staged:
+                staged.write(json.dumps(settings, indent=2) + "\n")
+            os.replace(staged.name, target)
+        finally:
+            Path(staged.name).unlink(missing_ok=True)
+    except OSError as e:
+        print(f"無法寫入設定檔 {settings_path}（{e}）", file=sys.stderr)
+        return 1
     print(f"hook 已寫入 {settings_path}")
     return 0
 

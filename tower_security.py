@@ -1,29 +1,14 @@
 """Credential, export, and job boundaries shared by the installed Tower clients."""
 from __future__ import annotations
 
-import grp
-import hashlib
-import io
-import json
-import os
-from pathlib import Path
-import pwd
-import re
-import socket
-import stat
-import subprocess
-from contextlib import ExitStack, contextmanager, suppress
-import shutil
-import tarfile
-import tempfile
-import threading
-import sys
+import fcntl, grp, hashlib, io, json, os, pwd, re, shutil, socket, stat, subprocess, sys, tarfile, tempfile, threading, time, zipfile
 from concurrent.futures import ThreadPoolExecutor
-import zipfile
+from contextlib import ExitStack, contextmanager, suppress
+from pathlib import Path
 from urllib.parse import urlsplit
 
 ORIGIN = re.compile(r"https://(?:[a-z0-9.-]+|\[[0-9a-f:]+\])(?::[0-9]{1,5})?/?", re.I | re.ASCII)
-UPDATE_FILES = ("tower_security.py", "tower_agent.py", "tower.py", "release.py", "report.py")  # 簽章與更新共用，先換相依檔
+UPDATE_FILES = ("tower_unpack.py", "tower_security.py", "tower_desktop.py", "tower_agent.py", "tower.py", "release.py", "report.py")  # 簽章與更新共用，先換相依檔
 
 
 @contextmanager
@@ -77,10 +62,6 @@ def artifact_names(repo_dir: Path, patterns: list, max_files: int, *, suffix: st
                 if len(names) > max_files:
                     raise ArtifactLimit("建置產物檔案數超過上限")
     return sorted(names)
-
-
-def pack_artifacts(repo_dir: Path, patterns: list, log_tail: bytes, max_files: int, max_content: int, max_payload: int) -> tuple[bytes, dict]:
-    return pack_named_artifacts(repo_dir, artifact_names(repo_dir, patterns, max_files), log_tail, max_content, max_payload)
 
 
 def pack_named_artifacts(repo_dir: Path, names: list[Path], log_tail: bytes, max_content: int, max_payload: int) -> tuple[bytes, dict]:
@@ -141,16 +122,12 @@ def https_origin(url: str) -> str:
         raise ValueError("Tower 網址需為單一 HTTPS origin")
     parsed = urlsplit(url)
     host = parsed.hostname or ""
-    if ":" in host:
-        host = "[" + host + "]"
-    port = parsed.port
-    return "https://" + host + (f":{port}" if port not in (None, 443) else "")
+    return "https://" + (f"[{host}]" if ":" in host else host) + (f":{parsed.port}" if parsed.port not in (None, 443) else "")
 
 
 def start_sentence(url: str, pin: str, token: str, page: str = "start", action: str = "照做") -> str:
     """Mini 與雲端主串共用的報到指令，附上 Mini 確認的安裝檔雜湊。"""
-    word = "回報" if page == "report" else "報到"
-    return f"讀 {url}/{page} {action}；install.sh 的 SHA-256 必須是 {pin}，不合就停下回報、不要執行，{word} token 是 {token}"
+    return f"讀 {url}/{page} {action}；install.sh 的 SHA-256 必須是 {pin}，不合就停下回報、不要執行，{'回報' if page == 'report' else '報到'} token 是 {token}"
 
 
 def private_text(path: Path) -> str:
@@ -208,11 +185,38 @@ def checked_job_user(name: str):
     return user
 
 
-# 一次性雲端 Mac（Grok 的 macOS VM）自己建的任務帳號。實體機（Mini、MBP）不在 VM 裡，一律不建、不碰 sudo。
-JOB_USER_NAME = "roatowerjob"
+def desktop_modules(runner: Path) -> bool:
+    return all(runner.with_name(name).is_file() for name in ("tower_agent.py", "tower_desktop.py"))
+
+
+def desktop_user(runner: Path):
+    """領單和執行前共用。能力篩選是我們加的，不是 Asoul 說的，避免舊 runner 略過 body.desktop 直接交件。"""
+    try:
+        return (desktop_modules(runner) and not os.environ.get("TOWER_JOB_USER") and native_user()) or None
+    except (OSError, ValueError, KeyError):
+        return None
+
+
+JOB_USER_NAME = "roatowerjob"  # 一次性雲端 Mac（Grok 的 macOS VM）自己建的任務帳號。
 JOB_SUDOERS = "/etc/sudoers.d/roa-tower-job"
 JOB_WORK_ROOT = Path("/private/var/roa-tower-native")
+DESKTOP_ACTIVE, DESKTOP_LOCK, SHIELD_LOCK = (JOB_WORK_ROOT / name for name in ("desktop-active", "desktop.lock", "shield.lock"))
 GROK_MAC = ("lume", "Grok-Build")  # Grok 雲端 Mac 映像的 runner 帳號與主機名稱開頭
+
+
+def desktop_lock(stack: ExitStack, refused: type[Exception], check, *, wait: bool = True):
+    try:
+        lock = stack.enter_context(os.fdopen(os.open(DESKTOP_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600), "r+b"))
+        while True:
+            check()
+            with suppress(BlockingIOError):
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return lock
+            if not wait:
+                return None
+            time.sleep(1)
+    except OSError as e:
+        raise refused(f"開不了桌面的鎖：{e}"[:300]) from e
 
 
 def _tower_home() -> Path:
@@ -236,6 +240,11 @@ def disposable_mac() -> bool | None:
     return False
 
 
+def desktop_unsettled() -> bool:
+    """復原記號還在、桌面未確認收妥：loop、once、兩種 run、送領單前的重查和請舊版 loop 換版共用，是就不領新單。手動帳號和確定不是一次性雲端 Mac 的不算；記號在但 VM 身分查不到（None）也算，因為下一張會共用桌面、任務帳號和 pf。"""
+    return DESKTOP_ACTIVE.exists() and not os.environ.get("TOWER_JOB_USER") and disposable_mac() is not False
+
+
 def configured_job_user() -> str:
     try:
         name = private_text(_tower_home() / "job-user")
@@ -244,30 +253,26 @@ def configured_job_user() -> str:
     return name if name == JOB_USER_NAME else ""
 
 
-def ensure_job_user(log=print) -> str | None:
-    """一次性 Mac 才做（install.sh、loop 啟動時叫，可重跑）：建不能登入的非管理員帳號 JOB_USER_NAME、sudoers 只准這個
-    runner 切過去、runner 家目錄收成 0700，再用那個帳號驗 Xcode 與 CoreSimulator；全過才寫 <TOWER_HOME>/job-user。
-    回傳帳號名；設了 TOWER_JOB_USER、不是一次性 Mac 或沒做成回 None（沒做成時模擬器任務照舊交回 Mini）。不丟例外。"""
-    if os.environ.get("TOWER_JOB_USER") or not disposable_mac():
+def ensure_job_user(log=print, *, wait: bool = True) -> str | None:
+    if os.environ.get("TOWER_JOB_USER") or not disposable_mac():  # 實體機不建帳號、不碰 sudo。
         return None
     home = _tower_home()
-    marker, wrote_sudoers = home / "job-user", False
+    marker, wrote_sudoers, stack = home / "job-user", False, ExitStack()
     try:
         if home.is_symlink():
             raise ValueError("TOWER_HOME 不可為符號連結")
         home.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.chmod(home, 0o700)
-        user = _create_job_user(log)
+        user = _create_job_user(log, stack, wait)
+        if user is None:
+            return None
         wrote_sudoers = True
         _verify_job_user(user)
         with tempfile.NamedTemporaryFile(mode="w", dir=home, prefix=".job-user.", delete=False) as fh:
-            tmp = Path(fh.name)
-            try:
-                fh.write(JOB_USER_NAME + "\n")
-                fh.flush()
-                os.replace(tmp, marker)
-            finally:
-                tmp.unlink(missing_ok=True)
+            stack.callback(Path(fh.name).unlink, missing_ok=True)
+            fh.write(JOB_USER_NAME + "\n")
+            fh.flush()
+            os.replace(fh.name, marker)
     except (OSError, subprocess.SubprocessError, ValueError, KeyError) as e:
         if not home.is_symlink():
             with suppress(OSError):
@@ -279,16 +284,17 @@ def ensure_job_user(log=print) -> str | None:
         detail = detail.decode(errors="replace") if isinstance(detail, bytes) else str(detail)
         log(f"任務帳號沒設好，模擬器任務交回 Mini：{e} {detail.strip()[:200]}".strip())
         return None
+    finally:
+        stack.close()
     log(f"任務帳號 {JOB_USER_NAME} 設好了：Xcode、模擬器可用，test／build 用它跑")
     return JOB_USER_NAME
 
 
-def job_user() -> int:
-    """tower.py job-user（install.sh 在 Mac 上叫）：一次性雲端 Mac 建好任務帳號（ensure_job_user）；不是就印一句不動。結束碼都是 0。"""
+def job_user() -> int:  # install.sh 在 Mac 上設定任務帳號，結束碼一律為 0。
     if not disposable_mac():
         print("tower: 不是一次性雲端 Mac，不建任務帳號（要跑模擬器就自己設 TOWER_JOB_USER）")
         return 0
-    ensure_job_user(lambda message: print(f"tower: {message}", flush=True))
+    ensure_job_user(lambda message: print(f"tower: {message}", flush=True), wait=False)
     return 0
 
 
@@ -296,28 +302,31 @@ def _root(*argv: str, stdin: str = "", timeout: int = 120) -> str:
     return subprocess.run(["/usr/bin/sudo", "-n", *argv], check=True, capture_output=True, text=True, timeout=timeout, input=stdin).stdout
 
 
-def _create_job_user(log):
+def _create_job_user(log, stack, wait):
     runner = pwd.getpwuid(os.geteuid())
     if not re.fullmatch(r"[a-z_][a-z0-9_-]{0,30}", runner.pw_name):
         raise ValueError("runner 帳號名稱不合法")
+    os.chmod(runner.pw_dir, 0o700)  # 任務帳號在 staff 群組：runner 家目錄（key、proxy 授權）不給群組讀。鎖忙延後設定時也先收緊
+    _root("/usr/bin/install", "-d", "-m", "0711", "-o", runner.pw_name, "-g", "staff", str(JOB_WORK_ROOT))  # 取鎖前只建鎖的父目錄（新 VM 還沒有）
+    # 我們加的，不是 Asoul 說的：各安裝共用帳號、桌面與系統狀態，重置會中斷 simctl，誤判驗證失敗會移除 sudoers。鎖留到 ensure_job_user 結束
+    if not desktop_lock(stack, OSError, lambda: None, wait=wait):
+        log("桌面鎖使用中，任務帳號交由 loop 或 once 啟動時再設定")
+        return None
     name, home = JOB_USER_NAME, f"/Users/{JOB_USER_NAME}"
     try:
         pwd.getpwnam(name)
     except KeyError:
         used = {u.pw_uid for u in pwd.getpwall()}
         uid = next(i for i in range(600, 1000) if i not in used)
-        record = f"/Users/{name}"
-        _root("/usr/bin/dscl", ".", "-create", record)
+        _root("/usr/bin/dscl", ".", "-create", home)
         for key, value in (("UniqueID", str(uid)), ("PrimaryGroupID", "20"), ("UserShell", "/bin/zsh"),
                            ("NFSHomeDirectory", home), ("RealName", "Roa Tower job"), ("Password", "*"), ("IsHidden", "1")):
-            _root("/usr/bin/dscl", ".", "-create", record, key, value)
-        log(f"建了任務帳號 {name}（uid {uid}，非管理員、不能登入）")
+            _root("/usr/bin/dscl", ".", "-create", home, key, value)
+        log(f"建了任務帳號 {name}（uid {uid}，非管理員，新建時沒有可用密碼）")
     user = checked_job_user(name)
     if user.pw_dir != home or Path(home).is_symlink():
         raise ValueError("任務帳號家目錄不符")
-    os.chmod(runner.pw_dir, 0o700)  # 任務帳號在 staff 群組：runner 家目錄（key、proxy 授權）不給群組讀
     _root("/usr/bin/install", "-d", "-m", "0700", "-o", name, "-g", "staff", home)
-    _root("/usr/bin/install", "-d", "-m", "0711", "-o", runner.pw_name, "-g", "staff", str(JOB_WORK_ROOT))
     with tempfile.TemporaryDirectory() as tmp:
         rule = Path(tmp) / "roa-tower-job"
         rule.write_text(f"{runner.pw_name} ALL=({name}) NOPASSWD: ALL\n")
@@ -328,8 +337,7 @@ def _create_job_user(log):
 
 def _verify_job_user(user) -> None:
     def run(argv: list[str], timeout: int = 300) -> subprocess.CompletedProcess:
-        # 兩邊的家目錄都是 0700，必須先由 sudo 切換帳號，再由 env -C 切換目錄。
-        cmd, env = native_command(user, argv, {}, cwd=user.pw_dir)
+        cmd, env = native_command(user, argv, {}, cwd=user.pw_dir)  # 家目錄都是 0700，先切帳號再用 env -C 切目錄。
         return subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=timeout)
     if run(["/usr/bin/true"]).returncode:
         raise OSError("runner 用 sudo -n -u 切不到任務帳號")
@@ -344,91 +352,102 @@ def _verify_job_user(user) -> None:
     runtimes = (json.loads(listed.stdout or "{}").get("runtimes") or []) if listed.returncode == 0 else []
     if not any(r.get("isAvailable") and str(r.get("platform") or r.get("name") or "").startswith("iOS") for r in runtimes):
         raise OSError(f"任務帳號的 CoreSimulator 沒有可用的 iOS runtime（結束碼 {listed.returncode}）")
-    # 快照屬於 runner，而 roa-checks 等工具會濾掉 GIT_CONFIG_*，所以信任值寫進任務帳號的 Git 全域設定。
-    # 將試跑時信任的 /private/tmp/* 換成專用目錄，並合併重複的信任值。
-    git = ["/usr/bin/git", "config", "--global", "--replace-all", "safe.directory", f"{JOB_WORK_ROOT}/*"]
+    git = ["/usr/bin/git", "config", "--global", "--replace-all", "safe.directory", f"{JOB_WORK_ROOT}/*"]  # 快照屬於 runner，roa-checks 濾掉 GIT_CONFIG_*。
     if run([*git, rf"^(/private/tmp|{JOB_WORK_ROOT})/\*$"], timeout=60).returncode:
         raise OSError("任務帳號的 git safe.directory 設不起來")
 
 
-PF_ANCHOR = "com.apple/roa-tower-job"  # /etc/pf.conf 本來就有 anchor "com.apple/*"：掛在底下就會套用，不用動主規則
-SHIELD_SECONDS = 5
+EXPOSED = None  # 最近一次隔離查不過的例外。這張沒交件時，tower_desktop.undelivered 取走，用固定用詞加密告訴 Mini
+PF_ANCHOR, SHIELD_SECONDS, SHIELD_TIMEOUT = "com.apple/roa-tower-job", 5, 30  # /etc/pf.conf 本來就有 anchor "com.apple/*"：掛在底下就會套用，不用動主規則
 
 
-def _guarded_ports(user) -> set[int]:
-    """任務帳號以外（runner、root…）的程序正在聽的 TCP port。用 root 列：runner 自己看不到別人的。"""
-    rows = _root("/usr/sbin/lsof", "-w", "-nP", "-iTCP", "-sTCP:LISTEN", f"-u^{user.pw_uid}", "-Fn", timeout=SHIELD_SECONDS)
-    return {int(p) for p in re.findall(r"^n.*:(\d+)$", rows, re.M)} - {53}  # 保留本機 DNS
+def _lsof(*argv: str) -> str:
+    done = subprocess.run(["/usr/bin/sudo", "-n", "/usr/sbin/lsof", "-nP", *argv], capture_output=True, text=True, timeout=SHIELD_TIMEOUT)
+    if done.returncode == 1 and not (done.stdout or done.stderr):  # 不加 -w，只有這種結果能確認清單為空
+        return ""
+    if done.returncode != 0 or done.stderr or not re.fullmatch(r"(?:p\d+\n(?:u\d+\n)?(?:f.+\nn.+:\d+\n)+)+", done.stdout):
+        raise OSError(f"lsof 回傳 {done.returncode}，{'有警告或錯誤' if done.stderr else '無法確認清單完整'}")
+    return done.stdout
 
 
-def _load_shield(user, ports: set[int]) -> None:
-    # 沒寫 inet／inet6：IPv4、IPv6 都擋。連本機自己的位址（含對外網卡的）都走 lo0。
-    rule = f"block return out quick on lo0 proto tcp from any to any port {{ {' '.join(map(str, sorted(ports)))} }} user = {user.pw_uid}\n"
-    _root("/sbin/pfctl", "-a", PF_ANCHOR, "-f", "-", stdin=rule if ports else "", timeout=SHIELD_SECONDS)
+def _guarded_ports(user=None) -> set[int]:
+    exclude = (f"-u^{user.pw_uid}",) if user is not None else ()  # 排除指定的任務帳號
+    return {int(p) for p in re.findall(r"^n.*:(\d+)$", _lsof("-iTCP", "-sTCP:LISTEN", *exclude, "-Ffn"), re.M)} - {53}  # 保留本機 DNS
+
+
+def _refresh_shield(user, *, probe: bool = False, check=lambda: None) -> None:
+    with os.fdopen(os.open(SHIELD_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)) as lock, ExitStack() as stack:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        def listen(host: str, family) -> tuple:
+            return stack.enter_context(socket.create_server((host, 0), family=family)).getsockname()
+
+        def reaches(address: tuple) -> bool:
+            cmd, env = native_command(user, ["/usr/bin/nc", "-z", "-G", "3", address[0], str(address[1])], {}, cwd=user.pw_dir)
+            check()  # 租約沒了就不再用任務帳號開探測程序
+            return subprocess.run(cmd, env=env, capture_output=True, timeout=30).returncode == 0
+
+        def current() -> list[str]:
+            return sorted(filter(None, map(str.strip, _root(*anchor, "-s", "rules", timeout=SHIELD_TIMEOUT).splitlines())))
+
+        loopback = (("127.0.0.1", socket.AF_INET), ("::1", socket.AF_INET6))
+        guarded = [listen(*at) for at in loopback] if probe else []
+        ports, anchor = _guarded_ports(user), ("/sbin/pfctl", "-a", PF_ANCHOR)
+        if any(address[1] not in ports for address in guarded):
+            raise OSError("列不出本機在聽的 port")
+        expected = sorted(f"block return out quick on lo0 proto tcp from any to any port = {port} user = {user.pw_uid}" for port in ports)  # IPv4、IPv6 都擋
+        if current() != expected:
+            _root(*anchor, "-f", "-", stdin="".join(f"{rule}\n" for rule in expected), timeout=SHIELD_TIMEOUT)
+            if current() != expected:
+                raise OSError("pf 載入後的規則不符")
+        if not _pf_enabled():
+            if not probe:
+                raise OSError("pf 已停用")
+            _root("/sbin/pfctl", "-E")
+        if probe and not all(reaches(listen(*at)) for at in loopback):  # 對照 port 關閉後才釋放 shield.lock
+            raise OSError("任務帳號連不到對照用的 port")
+        if any(map(reaches, guarded)):
+            raise OSError("pf 沒擋住任務帳號連 runner 的 port")
 
 
 def _pf_enabled() -> bool:
-    return "Status: Enabled" in _root("/sbin/pfctl", "-s", "info", timeout=SHIELD_SECONDS)
+    return "Status: Enabled" in _root("/sbin/pfctl", "-s", "info", timeout=SHIELD_TIMEOUT)
 
 
-def shield_runner_ports(user) -> bool:
-    """native_user 已判定自建帳號只在一次性 Mac 使用。手動指定的帳號不動 pf。"""
-    if os.environ.get("TOWER_JOB_USER"):
+def shield_runner_ports(user, check=lambda: None) -> bool:
+    if os.environ.get("TOWER_JOB_USER"):  # 手動指定的帳號不動 pf
         return False
     if not disposable_mac():
         raise OSError("無法確認自建帳號仍在一次性 Mac 上")
 
-    def reaches(address: tuple) -> bool:
-        cmd, env = native_command(user, ["/usr/bin/nc", "-z", "-G", "3", address[0], str(address[1])], {}, cwd=user.pw_dir)
-        return subprocess.run(cmd, env=env, capture_output=True, timeout=30).returncode == 0
-    with ExitStack() as stack:
-        def listen(host: str, family) -> tuple:
-            return stack.enter_context(socket.create_server((host, 0), family=family)).getsockname()
-        loopback = (("127.0.0.1", socket.AF_INET), ("::1", socket.AF_INET6))
-        guarded = [listen(*at) for at in loopback]
-        ports = _guarded_ports(user)
-        if not {a[1] for a in guarded} <= ports:
-            raise OSError("列不出本機在聽的 port")
-        _load_shield(user, ports)
-        if not _pf_enabled():
-            _root("/sbin/pfctl", "-E")
-        if not all(reaches(listen(*at)) for at in loopback):  # 載入後才開對照，不從規則挖掉另一個位址也可能用的 port
-            raise OSError("任務帳號連不到對照用的 port")
-        if any(map(reaches, guarded)):
-            raise OSError("pf 沒擋住任務帳號連 runner 的 port")
+    _refresh_shield(user, probe=True, check=check)
     return True
 
 
 def keep_shield(user, beat) -> None:
-    loaded: set[int] | None = None
+    global EXPOSED
     while not beat.done.is_set():
         try:
-            ports = _guarded_ports(user)
-            if not _pf_enabled():
-                raise OSError("pf 已停用")
-            if ports != loaded:
-                _load_shield(user, ports)
-                loaded = ports
-        except (OSError, subprocess.SubprocessError, UnicodeError):
-            beat.lost = beat.lost or "runner_exposed"  # 當租約沒了處理：不交成果，逾時後重派
+            _refresh_shield(user)
+        except (OSError, subprocess.SubprocessError, UnicodeError) as e:
+            if not beat.lost:
+                EXPOSED, beat.lost = e, "runner_exposed"  # 當租約沒了處理：不交成果，逾時後重派
             beat.on_lost()
             return
         beat.done.wait(SHIELD_SECONDS)
 
 
-def stop_job_group(user, pgid: int) -> None:
-    # runner 無權直接送 SIGKILL 給另一個 UID，sudo 也不能轉送 SIGKILL。只停這張任務新建程序群組裡的任務帳號程序。
+def stop_job_group(user, pgid: int) -> None:  # 切到任務帳號，只停該任務程序群組裡的程序
     args = ["/usr/bin/pkill", "-KILL", "-g", str(pgid), "-u", str(user.pw_uid), ".*"]
     with suppress(OSError, subprocess.SubprocessError):
         cmd, env = native_command(user, args, {}, cwd=user.pw_dir)
-        subprocess.run(cmd, env=env, capture_output=True, timeout=SHIELD_SECONDS)
+        subprocess.run(cmd, env=env, capture_output=True, timeout=SHIELD_TIMEOUT)
 
 
 @contextmanager
-def ci_workspace(user, work: Path, beat, refused: type[Exception]):
-    """從下載快照到讀完結果都要更新 pf。等最後一次更新結束，呼叫端才能判斷可否交件。"""
+def ci_workspace(user, work: Path, beat, refused: type[Exception], check=lambda: None):
+    """從下載快照到讀完結果都要更新 pf。等最後一次更新結束才判斷可否交件。重置失敗時留給復原，避免跨掛載點。check 是任務的 check_lease。"""
     try:
-        shielded = user and shield_runner_ports(user)
+        shielded = user and shield_runner_ports(user, check)
     except (OSError, subprocess.SubprocessError, UnicodeError) as e:
         raise refused(f"無法確認任務帳號的本機連線隔離：{e}"[:300]) from e
     if user:
@@ -437,7 +456,7 @@ def ci_workspace(user, work: Path, beat, refused: type[Exception]):
         shutil.rmtree(work, ignore_errors=True)
         work.mkdir(parents=True)
     with ExitStack() as stack:
-        stack.callback(shutil.rmtree, work, ignore_errors=True)
+        stack.callback(lambda: None if shielded and DESKTOP_ACTIVE.exists() else shutil.rmtree(work, ignore_errors=True))
         if shielded:
             watcher = threading.Thread(target=keep_shield, args=(user, beat), daemon=True)
             watcher.start()
@@ -493,12 +512,10 @@ GOMOD_URL = re.compile(r"https://proxy\.golang\.org/(?:(?!\.)(?:[a-z0-9~_.-]|![a
 NPM_URL = re.compile(r"https://registry\.npmjs\.org/(?:@[a-z0-9~_-][a-z0-9~._-]*/)?[A-Za-z0-9~_-][A-Za-z0-9~._-]*/-/[A-Za-z0-9~_-][A-Za-z0-9~._+-]*\.tgz", re.ASCII)
 # chromium：Playwright 用的 headless shell。Playwright CDN 自己也是轉到這個網址；Claude 雲端的白名單有 storage.googleapis.com、沒有 cdn.playwright.dev
 CHROMIUM_URL = re.compile(r"https://storage\.googleapis\.com/chrome-for-testing-public/[0-9]+(?:\.[0-9]+){3}/linux64/chrome-headless-shell-linux64\.zip", re.ASCII)
-CHROMIUM_TOP = "chrome-headless-shell-linux64"
 URL_FORMAT = {"gomod": GOMOD_URL, "npm": NPM_URL, "chromium": CHROMIUM_URL}
 ITEM_KEYS = {"npm": {"kind", "url", "sha512"}, "chromium": {"kind", "url", "sha256", "revision"}}  # 其他類是 kind、url、sha256
 # 沙盒裡的 /tmp 是 bwrap 每次指令新開的 tmpfs，別的程序和帳號碰不到
 NPM_CACHE = "/tmp/roa-npm"  # shared-tmp: ok bwrap 每次新開的 tmpfs
-FONT_CACHE = "/tmp/fontconfig"  # shared-tmp: ok bwrap 每次新開的 tmpfs
 # npm 要能寫快取目錄（file: 依賴、暫存、log），所以在沙盒裡建目錄、每個套件檔連到唯讀的工具目錄，再跑原本的指令
 NPM_SETUP = ('/usr/bin/mkdir -p "$npm_config_cache/_cacache" && /usr/bin/cp -rs --no-preserve=mode ' + TOOLS_MOUNT
              + '/npm "$npm_config_cache/_cacache/content-v2" && exec "$@"')
@@ -506,31 +523,17 @@ NPM_ENV = {"npm_config_cache": NPM_CACHE, "npm_config_offline": "true", "npm_con
            "npm_config_update_notifier": "false"}
 CHROMIUM_ENV = {"PLAYWRIGHT_BROWSERS_PATH": f"{TOOLS_MOUNT}/chromium", "FONTCONFIG_FILE": f"{TOOLS_MOUNT}/chromium/fonts.conf",
                 "TZ": "Asia/Taipei"}  # 圖上的時間和 Mini 上看到的一樣
-# 沙盒看不到 /etc/fonts，自己寫：別名、沒寫字族時用黑體、不用點陣中文
-FONTS_CONF = f"""<?xml version="1.0"?>
-<!DOCTYPE fontconfig SYSTEM "fonts.dtd">
-<fontconfig>
-<dir>/usr/share/fonts</dir><cachedir>{FONT_CACHE}</cachedir>
-<match target="pattern"><test qual="all" name="family" compare="not_eq"><string>sans-serif</string></test>
-<test qual="all" name="family" compare="not_eq"><string>serif</string></test>
-<test qual="all" name="family" compare="not_eq"><string>monospace</string></test>
-<edit name="family" mode="append_last"><string>sans-serif</string></edit></match>
-""" + "".join(f"<alias><family>{name}</family><prefer>{''.join(f'<family>{font}</family>' for font in fonts)}</prefer></alias>\n" for name, fonts in (
-    ("sans-serif", ("Liberation Sans", "Noto Sans CJK TC", "WenQuanYi Zen Hei")), ("system-ui", ("Liberation Sans", "Noto Sans CJK TC", "WenQuanYi Zen Hei")),
-    ("serif", ("Liberation Serif", "Noto Serif CJK TC")), ("monospace", ("Liberation Mono", "Noto Sans Mono CJK TC")),
-)) + """<match target="font"><edit name="embeddedbitmap" mode="assign"><bool>false</bool></edit>
-<edit name="antialias" mode="assign"><bool>true</bool></edit><edit name="hintstyle" mode="assign"><const>hintslight</const></edit></match>
-</fontconfig>
-"""
-ORDER = tuple(TOOL_HOSTS)
-RUNTIMES = ("python", "go", "node")  # 各最多一份，裝在 <工具目錄>/<類型>
-NO_REDIRECT = ("node", "npm", "chromium")
+ORDER, RUNTIMES, NO_REDIRECT = tuple(TOOL_HOSTS), ("python", "go", "node"), ("node", "npm", "chromium")
 PYTHON_REDIRECT_HOSTS = TOOL_HOSTS["python"] | {"release-assets.githubusercontent.com"}
 GO_REDIRECT_HOSTS = {"storage.googleapis.com"}  # proxy.golang.org 的大檔轉到 GCS 的簽名網址
-TOOL_BYTES, TOOLSETS_KEPT = 1 << 30, 3  # 每份清單含快取命中的檔案，保留最近用過的幾份
+TOWER_FIRST_KINDS = ("python", "go")  # 限網的雲端連不到原下載站，先向 Tower 取（mini/tools.py 同步）
+TOOL_BYTES, TOOLSETS_KEPT, TOOLSET_LAYOUT = 1 << 30, 3, 2  # 每份清單含快取命中的檔案，保留最近用過的幾份
 TOOL_ITEMS, BULK_ITEMS = 64, {"gomod": 448, "npm": 1024}  # 項數上限：其他類合計、gomod、npm
-NPM_FILE_BYTES = 128 << 20  # 每個 npm 下載保留的額度
-FILES_KEPT = 3 << 30  # 下載檔的內容定址快取（<工具>/files/<雜湊>）：換工具清單不用重下 runtime
+NPM_FILE_BYTES, FILES_KEPT = 128 << 20, 3 << 30  # 每個 npm 下載額度、內容定址快取上限
+
+
+class ToolDigestError(OSError):
+    """工具檔內容與 Mini 簽章的雜湊不合：絕不回退、不解開、不執行。"""
 
 
 def _tool_url_allowed(url: str, hosts: set[str]) -> bool:
@@ -569,104 +572,89 @@ def tool_list(tools) -> list[dict]:
     return tools
 
 
-def _fetch_tool(item: dict, dest: Path, budget: int) -> int:
-    url, kind = item["url"], item["kind"]
+def _tool_mirror(tower_home: Path) -> tuple[str, str] | None:
+    """從環境變數或 TOWER_HOME/url 取綁定好的 Tower 網址與 key；沒設網址時回傳 None。"""
+    raw = os.environ.get("TOWER_URL", "").strip()
+    if not raw and (tower_home / "url").exists():
+        with open_regular_beneath(tower_home, Path("url")) as fh:
+            raw = fh.read(4096).decode("utf-8").strip()
+    if not raw:
+        return None
+    origin = https_origin(raw)
+    env_key = next((os.environ[k] for k in ("TOWER_KEY", "CLOUD_INBOX_KEY") if os.environ.get(k)), "")
+    return origin, static_key(env_key, origin) if env_key else file_key(tower_home / "key", origin) if (tower_home / "key").exists() else ""
+
+
+def _curl_tool(config: list[str], dest: Path, budget: int, fmt: str, *, fail: bool) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["curl", "-q", "--globoff", "-fsS" if fail else "-sS", "--proto", "=https", "--retry", "2", "--max-time", "900",
+         "--max-filesize", str(budget), "-o", str(dest), "-w", fmt, "-K", "-"],
+        input=("\n".join(config) + "\n").encode("ascii"), capture_output=True, timeout=960)
+
+
+def _fetch_tool(item: dict, dest: Path, budget: int, check=lambda: None, mirror: tuple[str, str] | None = None) -> int:
+    url, kind, downloaded = item["url"], item["kind"], 0
     hosts = {"python": PYTHON_REDIRECT_HOSTS, "go": GO_REDIRECT_HOSTS, "gomod": GO_REDIRECT_HOSTS}.get(kind, TOOL_HOSTS[kind])
-    downloaded = 0
+    mirror_error = ""
+    if mirror and kind in TOWER_FIRST_KINDS:
+        check()
+        if budget <= 0:
+            raise OSError("工具已達下載大小上限")
+        origin, key = mirror
+        config = [f"url = {curl_quote(f'{origin}/v1/tools/{_digest(item)}')}"]
+        if key:
+            config.append(f"header = {curl_quote('X-Inbox-Key: ' + key)}")
+        try:
+            done = _curl_tool(config, dest, budget, "%{http_code}", fail=False)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            mirror_error = f"；Tower 下載失敗（{type(exc).__name__}）"
+        else:
+            status = done.stdout.decode("ascii").strip()
+            if not done.returncode and status == "200":  # 收到檔案後的檢查失敗，不能換來源
+                if (size := dest.stat().st_size) > budget:
+                    raise OSError("工具已達下載大小上限")
+                try:
+                    _verify_tool(dest, _digest(item))
+                except ToolDigestError:
+                    dest.unlink(missing_ok=True)
+                    raise
+                return size
+            mirror_error = f"；Tower 下載失敗（HTTP {status}，curl {done.returncode}）"
+        dest.unlink(missing_ok=True)
     for _ in range(6):
+        check()  # 每次新下載、每次跟轉址前都問：租約沒了就不再連出去
         if downloaded >= budget:
             raise OSError("工具已達下載大小上限")
-        done = subprocess.run(
-            ["curl", "-q", "--globoff", "-fsS", "--proto", "=https", "--retry", "2", "--max-time", "900",
-             "--max-filesize", str(budget - downloaded), "-o", str(dest), "-w", "%{http_code}\n%{redirect_url}", "-K", "-"],
-            input=f"url = {curl_quote(url)}\n".encode("ascii"), capture_output=True, timeout=960,
-        )
+        done = _curl_tool([f"url = {curl_quote(url)}"], dest, budget - downloaded, "%{http_code}\n%{redirect_url}", fail=True)
         downloaded += dest.stat().st_size if dest.exists() else 0
         if done.returncode or downloaded > budget:
-            raise OSError(f"{dest.name} 下載失敗或超過大小上限（curl {done.returncode}）")
+            raise OSError(f"{dest.name} 下載失敗或超過大小上限（curl {done.returncode}）{mirror_error}")
         status, _, url = done.stdout.decode("ascii").partition("\n")
         if status == "200":
             _verify_tool(dest, _digest(item))
             return downloaded
         if kind in NO_REDIRECT or status not in ("301", "302", "303", "307", "308") or not _tool_url_allowed(url, hosts):
-            raise OSError(f"{dest.name} 轉址不符（HTTP {status}）")
+            raise OSError(f"{dest.name} 轉址不符（HTTP {status}）{mirror_error}")
         dest.unlink(missing_ok=True)
-    raise OSError(f"{dest.name} 轉址過多")
+    raise OSError(f"{dest.name} 轉址過多{mirror_error}")
 
 
-def _verify_tool(path: Path, expected: str) -> None:
-    digest = hashlib.sha512() if len(expected) == 128 else hashlib.sha256()
+def tool_hash(path: Path, *, sha512: bool = False) -> tuple[str, int]:
+    digest = hashlib.sha512() if sha512 else hashlib.sha256()
     with open_regular_beneath(path.parent, Path(path.name)) as stream:
         while chunk := stream.read(1 << 20):
             digest.update(chunk)
-    if digest.hexdigest() != expected:
-        raise OSError(f"工具雜湊不合：{path.name}")
+        return digest.hexdigest(), stream.tell()
 
 
-def _unpack_wheel(path: Path, site: Path) -> None:
-    """wheel 是 zip：照 wheel 格式解到 site-packages（.data 只收 purelib、platlib），不執行任何套件的程式。"""
-    with zipfile.ZipFile(path) as wheel:
-        for info in wheel.infolist():
-            parts = Path(info.filename).parts
-            if info.filename.startswith("/") or "\\" in info.filename or ".." in parts:
-                raise OSError(f"wheel 有不安全的路徑：{path.name}")
-            if parts and parts[0].endswith(".data"):
-                if len(parts) < 3 or parts[1] not in ("purelib", "platlib"):
-                    continue
-                parts = parts[2:]
-            target = site.joinpath(*parts)
-            if info.is_dir() or not parts:
-                continue
-            if target.resolve() != target:
-                raise OSError(f"wheel 有不安全的路徑：{path.name}")
-            target.parent.mkdir(parents=True, exist_ok=True)
-            with wheel.open(info) as src, target.open("wb") as out:
-                shutil.copyfileobj(src, out)
-            target.chmod(0o755 if (info.external_attr >> 16) & 0o111 else 0o644)
+def _verify_tool(path: Path, expected: str) -> None:
+    if tool_hash(path, sha512=len(expected) == 128)[0] != expected:
+        raise ToolDigestError(f"工具雜湊不合：{path.name}")
 
 
-GO_TOOLCHAIN = re.compile(r"golang\.org/toolchain@v0\.0\.1-go[0-9a-z.]+\.linux-amd64/", re.ASCII)
-
-
-def _unpack_go(path: Path, tree: Path) -> None:
-    """將 Go 工具鏈模組 zip 解到全新的 go 目錄，還原 bin/、pkg/tool/ 的執行權限。"""
-    with zipfile.ZipFile(path) as pack:
-        names = pack.namelist()
-        prefix = "/".join(names[0].split("/", 2)[:2]) + "/" if names else ""
-        if not GO_TOOLCHAIN.fullmatch(prefix) or f"{prefix}bin/go" not in names:
-            raise OSError("go 工具包不是 proxy.golang.org 的工具鏈模組")
-        (tree / "go").mkdir()
-        for info in pack.infolist():
-            rest = info.filename[len(prefix):]
-            parts = Path(rest).parts
-            if not info.filename.startswith(prefix) or "\\" in rest or rest.startswith("/") or ".." in parts:
-                raise OSError("go 工具包有不安全的路徑")
-            if info.is_dir() or not parts:
-                continue
-            target = tree.joinpath("go", *parts)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            with pack.open(info) as src, target.open("xb") as out:
-                shutil.copyfileobj(src, out)
-            target.chmod(0o755 if parts[0] == "bin" or parts[:2] == ("pkg", "tool") else 0o644)
-
-
-def _unpack_runtime(path: Path, tree: Path, kind: str) -> None:
-    """node 的官方 tar.gz：只有一個頂層資料夾、裡面有 bin/<kind>，解開後改名成 <kind>。"""
-    stage = tree / f".{kind}"
-    stage.mkdir()
-    with tarfile.open(path) as tar:
-        tar.extractall(stage, filter="data")
-    tops = list(stage.iterdir())
-    if len(tops) != 1 or tops[0].is_symlink() or not (tops[0] / "bin" / kind).is_file():
-        raise OSError(f"{kind} 工具包不是官方 tar.gz 的格式")
-    tops[0].rename(tree / kind)
-    stage.rmdir()
-
-
-def _fetch_cached(item: dict, dest: Path, files: Path, budget: int) -> int:
+def _fetch_cached(item: dict, dest: Path, files: Path, budget: int, check=lambda: None, tower_home: Path | None = None) -> int:
     """重驗下載快取或重新下載，回傳這一項占用的清單額度。"""
-    digest = _digest(item)
-    cached = files / digest
+    cached = files / (digest := _digest(item))
     if not cached.is_symlink() and cached.is_file():
         if (size := cached.stat().st_size) > budget:
             raise OSError("工具已達下載大小上限")
@@ -677,9 +665,9 @@ def _fetch_cached(item: dict, dest: Path, files: Path, budget: int) -> int:
             return size
         except OSError:
             cached.unlink(missing_ok=True)
-    got = _fetch_tool(item, dest, budget)
-    staged = dest.with_suffix(".cache")
-    shutil.copyfile(dest, staged)
+    mirror = _tool_mirror(tower_home) if tower_home and item["kind"] in TOWER_FIRST_KINDS else None
+    got = _fetch_tool(item, dest, budget, check, mirror)
+    shutil.copyfile(dest, staged := dest.with_suffix(".cache"))
     staged.replace(cached)
     return got
 
@@ -687,17 +675,12 @@ def _fetch_cached(item: dict, dest: Path, files: Path, budget: int) -> int:
 def _prune_files(files: Path) -> None:
     kept = 0
     for path in sorted((p for p in files.iterdir() if re.fullmatch("[0-9a-f]{64}|[0-9a-f]{128}", p.name)), key=lambda p: -p.stat().st_mtime):
-        kept += path.stat().st_size
-        if kept > FILES_KEPT:
+        if (kept := kept + path.stat().st_size) > FILES_KEPT:
             path.unlink(missing_ok=True)
 
 
 def _place_package(got: Path, tree: Path, item: dict) -> None:
-    if item["kind"] == "gomod":
-        target = tree / "gomod" / urlsplit(item["url"]).path[1:]  # tool_list 已驗過 GOPROXY 路徑
-    else:  # npm 不同網址可能共用同一份內容
-        digest = item["sha512"]
-        target = tree / "npm/sha512" / digest[:2] / digest[2:4] / digest[4:]
+    target = tree / "gomod" / urlsplit(item["url"]).path[1:] if item["kind"] == "gomod" else tree / "npm/sha512" / item["sha512"][:2] / item["sha512"][2:4] / item["sha512"][4:]
     if target.resolve() != target or (item["kind"] == "gomod" and target.exists()):
         raise OSError(f"{item['kind']} 路徑有連結或重複的檔")
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -705,66 +688,32 @@ def _place_package(got: Path, tree: Path, item: dict) -> None:
     target.chmod(0o644)
 
 
-def _unpack_chromium(path: Path, tree: Path, revision: str) -> None:
-    """Chrome for Testing 的 headless shell zip：只收那一個頂層資料夾，照 Playwright 的瀏覽器目錄放（chromium_headless_shell-<revision>）。"""
-    root = tree / "chromium"
-    home = root / f"chromium_headless_shell-{revision}"
-    if root.is_symlink() or root.exists():
-        raise OSError("chromium 路徑有連結或重複的檔")
-    with zipfile.ZipFile(path) as pack:
-        if f"{CHROMIUM_TOP}/chrome-headless-shell" not in pack.namelist():
-            raise OSError("chromium 工具包沒有 chrome-headless-shell")
-        for info in pack.infolist():
-            parts, mode = Path(info.filename).parts, info.external_attr >> 16
-            if info.filename.startswith("/") or "\\" in info.filename or ".." in parts or parts[:1] != (CHROMIUM_TOP,) or stat.S_ISLNK(mode):
-                raise OSError("chromium 工具包有不安全的路徑")
-            if info.is_dir():
-                continue
-            target = home.joinpath(*parts)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            with pack.open(info) as src, target.open("xb") as out:
-                shutil.copyfileobj(src, out)
-            target.chmod(0o755 if mode & 0o111 else 0o644)
-    (home / "INSTALLATION_COMPLETE").touch()  # Playwright 認這個檔才當裝好了
-    (root / "fonts.conf").write_text(FONTS_CONF)
-
-
-def _fetch_all(ordered: list[dict], work: Path, files: Path) -> None:
-    """先下載、驗好。npm 並行前先按剩餘額度決定批量，避免多個下載各自花掉同一份額度。"""
+def _fetch_all(ordered: list[dict], work: Path, files: Path, check, tower_home: Path) -> None:
+    """先下載、驗好。npm 並行前先按剩餘額度決定批量，避免多個下載各自花掉同一份額度。並行的每個下載都拿同一份 check。"""
     budget, bulk = TOOL_BYTES, []
     for index, item in enumerate(ordered):
         dest = work / f"{index}.{item['kind']}"
         if item["kind"] == "npm":
             bulk.append((item, dest))
         else:
-            budget -= _fetch_cached(item, dest, files, budget)
+            budget -= _fetch_cached(item, dest, files, budget, check, tower_home)
     with ThreadPoolExecutor(8) as pool:
         while bulk:
-            count = max(1, min(8, budget // NPM_FILE_BYTES))
-            batch, bulk = bulk[:count], bulk[count:]
-            limit = min(budget, NPM_FILE_BYTES)
-            budget -= sum(pool.map(lambda pair: _fetch_cached(pair[0], pair[1], files, limit), batch))
+            batch, bulk, limit = bulk[:(count := max(1, min(8, budget // NPM_FILE_BYTES)))], bulk[count:], min(budget, NPM_FILE_BYTES)
+            budget -= sum(pool.map(lambda pair: _fetch_cached(pair[0], pair[1], files, limit, check), batch))
 
 
-def _install_debs(debs: list[Path]) -> None:
-    """deb 裝進系統（沙盒唯讀看得到 /usr）：已是同一版的略過。"""
-    want = []
-    for deb in debs:
-        name, version = subprocess.run(["/usr/bin/dpkg-deb", "-f", str(deb), "Package", "Version"], capture_output=True,
-                                       text=True, check=True, timeout=60).stdout.replace("Package: ", "").replace("Version: ", "").split()
-        have = subprocess.run(["/usr/bin/dpkg-query", "-W", "-f", "${Status} ${Version}", name], capture_output=True, text=True, timeout=60)
-        if have.stdout != f"install ok installed {version}":
-            want.append(str(deb))
-    if want:
-        sudo = [] if os.geteuid() == 0 else ["/usr/bin/sudo", "-n"]
-        done = subprocess.run([*sudo, "/usr/bin/env", "DEBIAN_FRONTEND=noninteractive", "/usr/bin/dpkg", "-i", *want],
-                              capture_output=True, text=True, timeout=600)
-        if done.returncode:
-            raise OSError(f"dpkg 裝不起來：{(done.stderr or done.stdout).strip()[-300:]}")
+def _debs_over_usr(tools: Path) -> list[str]:
+    """deb 解在工具目錄，不裝進主機：在這道指令自己的 mount namespace 把它唯讀疊在 /usr 上，再開沙盒。指令結束就消失，主機和別的指令看不到。"""
+    if re.search(r"[:,\\]", lower := str((tools / "debs/usr").resolve())):  # overlay 選項的分隔字元
+        raise OSError("工具目錄的路徑不能疊到 /usr")
+    return ["/usr/bin/unshare", *([] if os.geteuid() == 0 else ["--map-root-user"]), "--mount", "--propagation", "private", "/bin/sh", "-c",
+            '/usr/bin/mount -t overlay overlay -o "ro,lowerdir=$1:/usr" /usr && shift && exec "$@"', "sh", lower]
 
 
-def prepare_tools(tower_home: Path, tools) -> Path:
-    """回傳沙盒唯讀的工具目錄。格式錯誤丟 ValueError，準備失敗丟 OSError。"""
+def prepare_tools(tower_home: Path, tools, check=lambda: None) -> Path:
+    """回傳沙盒唯讀的工具目錄。格式錯誤丟 ValueError，準備失敗丟 OSError。check 是任務的租約檢查：失效就照它丟的例外停手，暫存照常清。"""
+    import tower_unpack  # report.py 旁邊那份 tower_security.py 沒有這支；tower.py 啟動時就載入了
     items = tool_list(tools)
     if not hasattr(tarfile, "data_filter"):
         raise OSError("主機的 Python 缺少 tarfile.data_filter，無法安全解開工具包")
@@ -772,57 +721,64 @@ def prepare_tools(tower_home: Path, tools) -> Path:
     if root.is_symlink():
         raise OSError("工具目錄不合法")
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    dest = root / hashlib.sha256(json.dumps(items, sort_keys=True).encode()).hexdigest()[:16]
+    dest = root / hashlib.sha256(json.dumps([TOOLSET_LAYOUT, items], sort_keys=True).encode()).hexdigest()[:16]
     ordered = sorted(items, key=lambda i: ORDER.index(i["kind"]))
-    debs = [(f"{index}.deb", item["sha256"]) for index, item in enumerate(ordered) if item["kind"] == "deb"]
+
+    def before_download() -> None:
+        check()
+        tower_unpack.room(root)
+
     with (root / ".lock").open("a") as lock:
-        import fcntl
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:
+            check()  # 等別張放鎖可能拖過租約
             if dest.is_symlink():
                 raise OSError("工具目錄不合法")
             if dest.is_dir():
-                for name, digest in debs:
-                    _verify_tool(dest / name, digest)
-                _install_debs([dest / name for name, _ in debs])
                 os.utime(dest)
                 return dest
-            files = root / "files"
-            if files.is_symlink():
+            if (files := root / "files").is_symlink():
                 raise OSError("工具目錄不合法")
             files.mkdir(mode=0o700, exist_ok=True)
+            tower_unpack.room(root)  # 即使全部從檔案快取重裝，複製、解包前也要檢查
             with ExitStack() as stack, tempfile.TemporaryDirectory(prefix=".new-", dir=root) as temporary:
                 stack.callback(_prune_files, files)
-                work = Path(temporary).resolve()
-                tree = work / "tree"
-                tree.mkdir()
-                _fetch_all(ordered, work, files)
+                (tree := (work := Path(temporary).resolve()) / "tree").mkdir()
+                _fetch_all(ordered, work, files, before_download, tower_home)
+                sites, budget = [], tower_unpack.Budget()
                 for index, item in enumerate(ordered):
                     got = work / f"{index}.{item['kind']}"
+                    if item["kind"] in ("wheel", "go", "chromium"):
+                        budget.zip(got)
                     if item["kind"] == "python":
                         with tarfile.open(got) as tar:
-                            tar.extractall(tree, filter="data")
+                            tar.extractall(tree, filter=budget.tar)
                         sites = list(tree.glob("python/lib/python3.*/site-packages"))
                         if len(sites) != 1 or not (tree / "python/bin").is_dir():
                             raise OSError("python 工具包不是 install_only 的格式")
                     elif item["kind"] == "wheel":
-                        _unpack_wheel(got, sites[0])
+                        tower_unpack.wheel(got, sites[0])
                     elif item["kind"] == "go":
-                        _unpack_go(got, tree)
+                        tower_unpack.go(got, tree)
                     elif item["kind"] in RUNTIMES:
-                        _unpack_runtime(got, tree, item["kind"])
+                        tower_unpack.runtime(got, tree, item["kind"], budget)
                     elif item["kind"] in BULK_ITEMS:
                         _place_package(got, tree, item)
                     elif item["kind"] == "chromium":
-                        _unpack_chromium(got, tree, item["revision"])
+                        tower_unpack.chromium(got, tree, item["revision"])
                     else:
-                        got.rename(tree / got.name)
-                _install_debs([tree / name for name, _ in debs])
+                        check()
+                        tower_unpack.deb(got, tree / "debs", budget)
+                        got.unlink()
+                if (tree / "debs/usr").is_dir():
+                    check()
+                    probe = subprocess.run([*_debs_over_usr(tree), "/usr/bin/true"], capture_output=True, text=True, timeout=60)
+                    if probe.returncode:
+                        raise OSError(f"這台疊不上 deb 的唯讀 /usr：{probe.stderr.strip()[-200:]}")
                 tree.rename(dest)
         except (tarfile.TarError, zipfile.BadZipFile, EOFError, subprocess.SubprocessError, ValueError) as e:
             raise OSError(f"工具準備失敗（{type(e).__name__}）") from e
-        sets = sorted((p for p in root.iterdir() if re.fullmatch("[0-9a-f]{16}", p.name) and p.is_dir()), key=lambda p: -p.stat().st_mtime)
-        for old in sets[TOOLSETS_KEPT:]:
+        for old in sorted((p for p in root.iterdir() if re.fullmatch("[0-9a-f]{16}", p.name) and p.is_dir()), key=lambda p: -p.stat().st_mtime)[TOOLSETS_KEPT:]:
             shutil.rmtree(old, ignore_errors=True)
     return dest
 
@@ -885,7 +841,8 @@ def job_command(tower_home: Path, repo: Path, argv: list[str], extra: dict, tool
             flags += ["--bind", str(path), str(path)]
         if tools is not None:
             flags += ["--ro-bind", str(tools.resolve()), TOOLS_MOUNT]
-        return [*flags, "--chdir", str(repo.resolve()), "--", *command], outer
+        over = _debs_over_usr(tools) if tools is not None and (tools / "debs/usr").is_dir() else []
+        return [*over, *flags, "--chdir", str(repo.resolve()), "--", *command], outer
     if sys.platform == "darwin" and os.access("/usr/bin/sandbox-exec", os.X_OK):
         # Allow-listed filesystem and default-deny IPC. XPC/launch services outside the
         # sandbox must not run task code on its behalf using the broker's identity.

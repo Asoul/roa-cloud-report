@@ -1,10 +1,11 @@
 """Credential, export, and job boundaries shared by the installed Tower clients."""
 from __future__ import annotations
 
-import fcntl, grp, hashlib, io, json, os, pwd, re, shutil, socket, stat, subprocess, sys, tarfile, tempfile, threading, time, zipfile
+import errno, fcntl, grp, hashlib, io, json, os, pwd, re, selectors, shutil, signal, socket, stat, subprocess, sys, tarfile, tempfile, threading, time, zipfile
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
+from typing import Literal, overload
 from urllib.parse import urlsplit
 
 ORIGIN = re.compile(r"https://(?:[a-z0-9.-]+|\[[0-9a-f:]+\])(?::[0-9]{1,5})?/?", re.I | re.ASCII)
@@ -51,6 +52,58 @@ class ArtifactReader:
 
 class ArtifactLimit(Exception):
     """建置產物超過封存預算。"""
+
+
+class OutputLimit(subprocess.SubprocessError, ArtifactLimit):
+    """A subprocess exceeded its caller's output budget."""
+
+
+@overload
+def bounded_run(argv, *, timeout: float, limit: int = ..., check: bool = ..., text: Literal[False] = False,
+                **kwargs) -> subprocess.CompletedProcess[bytes]: ...
+
+
+@overload
+def bounded_run(argv, *, timeout: float, limit: int = ..., check: bool = ..., text: Literal[True],
+                **kwargs) -> subprocess.CompletedProcess[str]: ...
+
+
+def bounded_run(argv, *, timeout: float, limit: int = 4 << 20, check: bool = False, text: bool = False, **kwargs):
+    """Capture stdout within a byte budget, drain stderr, and reap the process on failure."""
+    deadline = time.monotonic() + timeout
+    stdout, stderr = bytearray(), bytearray()
+    with subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True, **kwargs) as proc:
+        try:
+            assert proc.stdout is not None and proc.stderr is not None  # both requested with PIPE
+            with selectors.DefaultSelector() as pipes:
+                pipes.register(proc.stdout, selectors.EVENT_READ)
+                pipes.register(proc.stderr, selectors.EVENT_READ)
+                while pipes.get_map():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise subprocess.TimeoutExpired(argv, timeout)
+                    for key, _ in pipes.select(remaining):
+                        chunk = os.read(key.fd, 65536)
+                        if not chunk:
+                            pipes.unregister(key.fileobj)
+                        elif key.fileobj is proc.stdout:
+                            if len(stdout) + len(chunk) > limit:
+                                raise OutputLimit(f"指令輸出超過 {limit} bytes")
+                            stdout.extend(chunk)
+                        else:
+                            stderr.extend(chunk[:max(0, 65536 - len(stderr))])
+            code = proc.wait(timeout=max(0, deadline - time.monotonic()))
+        except BaseException:
+            with suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            raise
+    if text:
+        done = subprocess.CompletedProcess(argv, code, stdout.decode(), stderr.decode(errors="replace"))
+    else:
+        done = subprocess.CompletedProcess(argv, code, bytes(stdout), bytes(stderr))
+    if check:
+        done.check_returncode()
+    return done
 
 
 def artifact_names(repo_dir: Path, patterns: list, max_files: int, *, suffix: str = "") -> list[Path]:
@@ -527,9 +580,13 @@ ORDER, RUNTIMES, NO_REDIRECT = tuple(TOOL_HOSTS), ("python", "go", "node"), ("no
 PYTHON_REDIRECT_HOSTS = TOOL_HOSTS["python"] | {"release-assets.githubusercontent.com"}
 GO_REDIRECT_HOSTS = {"storage.googleapis.com"}  # proxy.golang.org 的大檔轉到 GCS 的簽名網址
 TOWER_FIRST_KINDS = ("python", "go")  # 限網的雲端連不到原下載站，先向 Tower 取（mini/tools.py 同步）
-TOOL_BYTES, TOOLSETS_KEPT, TOOLSET_LAYOUT = 1 << 30, 3, 2  # 每份清單含快取命中的檔案，保留最近用過的幾份
+TOOL_BYTES, TOOLSETS_KEPT, TOOLSET_LAYOUT = 1 << 30, 3, 3  # 每份清單含快取命中的檔案，保留最近用過的幾份
 TOOL_ITEMS, BULK_ITEMS = 64, {"gomod": 448, "npm": 1024}  # 項數上限：其他類合計、gomod、npm
 NPM_FILE_BYTES, FILES_KEPT = 128 << 20, 3 << 30  # 每個 npm 下載額度、內容定址快取上限
+
+
+class ToolSizeError(OSError):
+    """工具檔案超過下載額度。"""
 
 
 class ToolDigestError(OSError):
@@ -586,10 +643,11 @@ def _tool_mirror(tower_home: Path) -> tuple[str, str] | None:
 
 
 def _curl_tool(config: list[str], dest: Path, budget: int, fmt: str, *, fail: bool) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        ["curl", "-q", "--globoff", "-fsS" if fail else "-sS", "--proto", "=https", "--retry", "2", "--max-time", "900",
-         "--max-filesize", str(budget), "-o", str(dest), "-w", fmt, "-K", "-"],
-        input=("\n".join(config) + "\n").encode("ascii"), capture_output=True, timeout=960)
+    import tower_unpack
+    cmd = ["curl", "-q", "--globoff", "-fsS" if fail else "-sS", "--proto", "=https", "--retry", "2", "--max-time", "900",
+           "--max-filesize", str(budget), "-o", str(dest), "-w", fmt, "-K", "-"]
+    return subprocess.run(tower_unpack.limited_download(cmd, budget), input=("\n".join(config) + "\n").encode("ascii"),
+                          capture_output=True, timeout=960)
 
 
 def _fetch_tool(item: dict, dest: Path, budget: int, check=lambda: None, mirror: tuple[str, str] | None = None) -> int:
@@ -599,7 +657,7 @@ def _fetch_tool(item: dict, dest: Path, budget: int, check=lambda: None, mirror:
     if mirror and kind in TOWER_FIRST_KINDS:
         check()
         if budget <= 0:
-            raise OSError("工具已達下載大小上限")
+            raise ToolSizeError("工具已達下載大小上限")
         origin, key = mirror
         config = [f"url = {curl_quote(f'{origin}/v1/tools/{_digest(item)}')}"]
         if key:
@@ -612,7 +670,7 @@ def _fetch_tool(item: dict, dest: Path, budget: int, check=lambda: None, mirror:
             status = done.stdout.decode("ascii").strip()
             if not done.returncode and status == "200":  # 收到檔案後的檢查失敗，不能換來源
                 if (size := dest.stat().st_size) > budget:
-                    raise OSError("工具已達下載大小上限")
+                    raise ToolSizeError("工具已達下載大小上限")
                 try:
                     _verify_tool(dest, _digest(item))
                 except ToolDigestError:
@@ -624,10 +682,12 @@ def _fetch_tool(item: dict, dest: Path, budget: int, check=lambda: None, mirror:
     for _ in range(6):
         check()  # 每次新下載、每次跟轉址前都問：租約沒了就不再連出去
         if downloaded >= budget:
-            raise OSError("工具已達下載大小上限")
+            raise ToolSizeError("工具已達下載大小上限")
         done = _curl_tool([f"url = {curl_quote(url)}"], dest, budget - downloaded, "%{http_code}\n%{redirect_url}", fail=True)
         downloaded += dest.stat().st_size if dest.exists() else 0
-        if done.returncode or downloaded > budget:
+        if done.returncode in (63, -signal.SIGXFSZ) or (done.returncode == 23 and downloaded >= budget) or downloaded > budget:
+            raise ToolSizeError("工具已達下載大小上限")
+        if done.returncode:
             raise OSError(f"{dest.name} 下載失敗或超過大小上限（curl {done.returncode}）{mirror_error}")
         status, _, url = done.stdout.decode("ascii").partition("\n")
         if status == "200":
@@ -654,10 +714,12 @@ def _verify_tool(path: Path, expected: str) -> None:
 
 def _fetch_cached(item: dict, dest: Path, files: Path, budget: int, check=lambda: None, tower_home: Path | None = None) -> int:
     """重驗下載快取或重新下載，回傳這一項占用的清單額度。"""
+    import tower_unpack
     cached = files / (digest := _digest(item))
     if not cached.is_symlink() and cached.is_file():
         if (size := cached.stat().st_size) > budget:
-            raise OSError("工具已達下載大小上限")
+            raise ToolSizeError("工具已達下載大小上限")
+        tower_unpack.room(dest.parent, size + 2 * (os.statvfs(dest.parent).f_frsize or 4096))
         shutil.copyfile(cached, dest)
         try:
             _verify_tool(dest, digest)
@@ -666,7 +728,16 @@ def _fetch_cached(item: dict, dest: Path, files: Path, budget: int, check=lambda
         except OSError:
             cached.unlink(missing_ok=True)
     mirror = _tool_mirror(tower_home) if tower_home and item["kind"] in TOWER_FIRST_KINDS else None
-    got = _fetch_tool(item, dest, budget, check, mirror)
+    block = os.statvfs(dest.parent).f_frsize or 4096
+    available = tower_unpack.room(dest.parent, 2 * block + 2) - 2 * block
+    limit = min(budget, available // 2)  # 下載檔與快取副本同時存在
+    try:
+        got = _fetch_tool(item, dest, limit, check, mirror)
+    except ToolSizeError as e:
+        if limit < budget:
+            raise OSError(errno.ENOSPC, "工具下載與快取會用掉磁碟保留空間") from e
+        raise
+    tower_unpack.room(files, dest.stat().st_size + 2 * block)
     shutil.copyfile(dest, staged := dest.with_suffix(".cache"))
     staged.replace(cached)
     return got
@@ -679,10 +750,11 @@ def _prune_files(files: Path) -> None:
             path.unlink(missing_ok=True)
 
 
-def _place_package(got: Path, tree: Path, item: dict) -> None:
+def _place_package(got: Path, tree: Path, item: dict, budget) -> None:
     target = tree / "gomod" / urlsplit(item["url"]).path[1:] if item["kind"] == "gomod" else tree / "npm/sha512" / item["sha512"][:2] / item["sha512"][2:4] / item["sha512"][4:]
     if target.resolve() != target or (item["kind"] == "gomod" and target.exists()):
         raise OSError(f"{item['kind']} 路徑有連結或重複的檔")
+    budget.output(tree, target, 0)  # 同卷 rename，只新增目錄和目錄項
     target.parent.mkdir(parents=True, exist_ok=True)
     got.replace(target)
     target.chmod(0o644)
@@ -690,6 +762,8 @@ def _place_package(got: Path, tree: Path, item: dict) -> None:
 
 def _fetch_all(ordered: list[dict], work: Path, files: Path, check, tower_home: Path) -> None:
     """先下載、驗好。npm 並行前先按剩餘額度決定批量，避免多個下載各自花掉同一份額度。並行的每個下載都拿同一份 check。"""
+    import tower_unpack
+
     budget, bulk = TOOL_BYTES, []
     for index, item in enumerate(ordered):
         dest = work / f"{index}.{item['kind']}"
@@ -699,16 +773,22 @@ def _fetch_all(ordered: list[dict], work: Path, files: Path, check, tower_home: 
             budget -= _fetch_cached(item, dest, files, budget, check, tower_home)
     with ThreadPoolExecutor(8) as pool:
         while bulk:
-            batch, bulk, limit = bulk[:(count := max(1, min(8, budget // NPM_FILE_BYTES)))], bulk[count:], min(budget, NPM_FILE_BYTES)
+            block = os.statvfs(work).f_frsize or 4096
+            capacity = min(budget // NPM_FILE_BYTES, tower_unpack.room(work) // (2 * NPM_FILE_BYTES + 4 * block))
+            count = max(1, min(8, capacity))
+            batch, bulk, limit = bulk[:count], bulk[count:], min(budget, NPM_FILE_BYTES)
             budget -= sum(pool.map(lambda pair: _fetch_cached(pair[0], pair[1], files, limit, check), batch))
 
 
 def _debs_over_usr(tools: Path) -> list[str]:
-    """deb 解在工具目錄，不裝進主機：在這道指令自己的 mount namespace 把它唯讀疊在 /usr 上，再開沙盒。指令結束就消失，主機和別的指令看不到。"""
+    """deb 解在工具目錄，不裝進主機：在私有 mount namespace 組合唯讀工具目錄，交給 bwrap 掛入任務的 /usr。"""
     if re.search(r"[:,\\]", lower := str((tools / "debs/usr").resolve())):  # overlay 選項的分隔字元
         raise OSError("工具目錄的路徑不能疊到 /usr")
+    merged = tools / ".merged-usr"
+    if Path(lower) != tools.resolve() / "debs/usr" or merged.is_symlink() or not merged.is_dir():
+        raise OSError("deb 掛載目錄不合法")
     return ["/usr/bin/unshare", *([] if os.geteuid() == 0 else ["--map-root-user"]), "--mount", "--propagation", "private", "/bin/sh", "-c",
-            '/usr/bin/mount -t overlay overlay -o "ro,lowerdir=$1:/usr" /usr && shift && exec "$@"', "sh", lower]
+            '/usr/bin/mount -t overlay overlay -o "ro,lowerdir=$2:/usr" "$1" && shift 2 && exec "$@"', "sh", str(merged.resolve()), lower]
 
 
 def prepare_tools(tower_home: Path, tools, check=lambda: None) -> Path:
@@ -740,37 +820,35 @@ def prepare_tools(tower_home: Path, tools, check=lambda: None) -> Path:
             if (files := root / "files").is_symlink():
                 raise OSError("工具目錄不合法")
             files.mkdir(mode=0o700, exist_ok=True)
-            tower_unpack.room(root)  # 即使全部從檔案快取重裝，複製、解包前也要檢查
-            with ExitStack() as stack, tempfile.TemporaryDirectory(prefix=".new-", dir=root) as temporary:
+            with tower_unpack.staging_lock(), ExitStack() as stack, tempfile.TemporaryDirectory(prefix=".new-", dir=root) as temporary:
+                before_download()  # 等待其他安裝後再確認租約與空間，含快取命中
                 stack.callback(_prune_files, files)
                 (tree := (work := Path(temporary).resolve()) / "tree").mkdir()
                 _fetch_all(ordered, work, files, before_download, tower_home)
                 sites, budget = [], tower_unpack.Budget()
                 for index, item in enumerate(ordered):
                     got = work / f"{index}.{item['kind']}"
-                    if item["kind"] in ("wheel", "go", "chromium"):
-                        budget.zip(got)
                     if item["kind"] == "python":
-                        with tarfile.open(got) as tar:
-                            tar.extractall(tree, filter=budget.tar)
+                        tower_unpack.runtime(got, tree, "python", budget)
                         sites = list(tree.glob("python/lib/python3.*/site-packages"))
                         if len(sites) != 1 or not (tree / "python/bin").is_dir():
                             raise OSError("python 工具包不是 install_only 的格式")
                     elif item["kind"] == "wheel":
-                        tower_unpack.wheel(got, sites[0])
+                        tower_unpack.wheel(got, sites[0], budget)
                     elif item["kind"] == "go":
-                        tower_unpack.go(got, tree)
+                        tower_unpack.go(got, tree, budget)
                     elif item["kind"] in RUNTIMES:
                         tower_unpack.runtime(got, tree, item["kind"], budget)
                     elif item["kind"] in BULK_ITEMS:
-                        _place_package(got, tree, item)
+                        _place_package(got, tree, item, budget)
                     elif item["kind"] == "chromium":
-                        tower_unpack.chromium(got, tree, item["revision"])
+                        tower_unpack.chromium(got, tree, item["revision"], budget)
                     else:
                         check()
                         tower_unpack.deb(got, tree / "debs", budget)
                         got.unlink()
-                if (tree / "debs/usr").is_dir():
+                if any(item["kind"] == "deb" for item in ordered) and (tree / "debs/usr").is_dir():
+                    budget.mkdir(tree / ".merged-usr")
                     check()
                     probe = subprocess.run([*_debs_over_usr(tree), "/usr/bin/true"], capture_output=True, text=True, timeout=60)
                     if probe.returncode:
@@ -825,9 +903,12 @@ def job_command(tower_home: Path, repo: Path, argv: list[str], extra: dict, tool
     if sys.platform == "linux" and os.access("/usr/bin/bwrap", os.X_OK):
         flags = ["/usr/bin/bwrap", "--unshare-all", "--die-with-parent", "--new-session", "--cap-drop", "ALL",
                  "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]
+        over = _debs_over_usr(tools) if tools is not None and (tools / ".merged-usr").is_dir() else []
         for name in (*system, "/etc/ld.so.cache", "/etc/alternatives", "/etc/passwd", "/etc/group"):
             path = Path(name)
-            if path.is_symlink():
+            if name == "/usr" and tools is not None and over:
+                flags += ["--ro-bind", str((tools / ".merged-usr").resolve()), name]
+            elif path.is_symlink():
                 flags += ["--symlink", os.readlink(path), name]
             elif path.exists():
                 flags += ["--ro-bind", name, name]
@@ -841,7 +922,6 @@ def job_command(tower_home: Path, repo: Path, argv: list[str], extra: dict, tool
             flags += ["--bind", str(path), str(path)]
         if tools is not None:
             flags += ["--ro-bind", str(tools.resolve()), TOOLS_MOUNT]
-        over = _debs_over_usr(tools) if tools is not None and (tools / "debs/usr").is_dir() else []
         return [*over, *flags, "--chdir", str(repo.resolve()), "--", *command], outer
     if sys.platform == "darwin" and os.access("/usr/bin/sandbox-exec", os.X_OK):
         # Allow-listed filesystem and default-deny IPC. XPC/launch services outside the

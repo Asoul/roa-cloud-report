@@ -35,7 +35,7 @@ import tarfile
 import tempfile
 import time
 from pathlib import Path
-from tower_security import open_regular_beneath
+from tower_security import bounded_run, open_regular_beneath
 
 PROJECT_RE = re.compile(r"\A[a-z0-9][a-z0-9-]{0,40}\Z")
 VERSION_RE = re.compile(r"\A[0-9A-Za-z][0-9A-Za-z.+_-]{0,39}\Z")
@@ -212,8 +212,8 @@ def source_files(root: Path, dist: Path) -> list[Path]:
     """git repo 照 git ls-files（含沒追蹤、沒被 .gitignore 的）；不是 git repo 就走目錄、略過 SKIP_DIRS。"""
     if any(os.path.lexists(base / ".git") for base in (root, *root.parents)):
         try:
-            listed = subprocess.run(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"], cwd=root, check=True,
-                                    capture_output=True, timeout=60).stdout.decode().split("\0")
+            listed = bounded_run(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"], cwd=root, check=True,
+                                 limit=MAX_FILES * 4096, timeout=60).stdout.decode().split("\0")
             files = [root / p for p in listed if p]
         except (OSError, subprocess.SubprocessError) as error:
             stderr = getattr(error, "stderr", None) or b""

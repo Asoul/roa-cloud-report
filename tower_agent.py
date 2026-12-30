@@ -7,6 +7,7 @@ from __future__ import annotations
 import base64
 import fcntl
 import hashlib
+import io
 import json
 import os
 import re
@@ -17,6 +18,7 @@ import threading
 import time
 from contextlib import ExitStack
 from datetime import datetime, timedelta
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
@@ -64,7 +66,12 @@ def agent_current() -> dict | None:
     return cur if isinstance(cur, dict) and cur else None
 
 
-def save_current(cur: dict | None, same: dict | None = None) -> bool:
+def same_ticket(cur: dict, held: dict) -> bool:
+    return (cur.get("id") == held.get("id") and cur.get("lease") == held.get("lease")
+            and cur.get("attempt", 0) == held.get("attempt", 0))
+
+
+def save_current(cur: dict | None, same: dict | None = None, *, active_only: bool = False) -> bool:
     """持 current.lock 更新；給了 same，就核對 id 和租約，刪除時先清工作目錄。"""
     current = agent_dir() / "current.json"
     current.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -72,7 +79,8 @@ def save_current(cur: dict | None, same: dict | None = None) -> bool:
     with current.with_suffix(".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if same is not None:
-            if not (held := agent_current()) or (held.get("id"), held.get("lease")) != (same.get("id"), same.get("lease")):
+            held = agent_current()
+            if not held or not same_ticket(same, held) or (active_only and held.get("lost")):
                 return False
             if cur is None:
                 shutil.rmtree(held["dir"], ignore_errors=True)
@@ -90,7 +98,7 @@ def lease_lost(cur: dict, held: dict | None = None) -> str:
     """領單、續租、交付、task-exec、done 共用的判定：cur 那份租約不在手上（換了別張、已放掉）、續租程序已記 lost，或過了最後確認的截止時間，回原因；還有效回空字串。
     until 從送出領單或上次成功續租的請求起算一個租期，用系統時間跨程序；舊版留下的票沒有 until，不看截止時間。held 給還沒登記的票自己（登記前要拒收時），只看它的截止時間。"""
     held = held or agent_current()
-    if not held or (held.get("id"), held.get("lease")) != (cur.get("id"), cur.get("lease")):
+    if not held or not same_ticket(cur, held):
         return "手上已不是這份租約"
     return held.get("lost") or ("續租沒成功，過了截止時間" if time.time() >= float(held.get("until") or "inf") else "")
 
@@ -246,14 +254,18 @@ def _submit_lock(cur: dict):
     return (agent_dir() / f"{cur['id']}.{cur.get('attempt', 0)}.submit.lock").open("w")
 
 
-def _pack_code(cur: dict, *, readonly_index: bool = False) -> tuple[bytes, dict, list[str]]:
+def _pack_code(cur: dict, *, readonly_index: bool = False) -> tuple[bytes, dict, tuple[int, list[str]]]:
     """收 tower-head 之後的改動（與選填 PNG 截圖）。readonly_index 在沙盒裡從 tower-head 另建索引，不碰 .git/index；runner 不自己複製，免得跟著任務放的連結讀寫沙盒外的檔。"""
     repo_dir, extra_env, tmp_idx = Path(cur["repo"]), {}, None
     if readonly_index:
         tmp_idx = Path(cur["dir"]).resolve() / "job-tmp" / f"handoff-{os.getpid()}.index"
         extra_env = {"GIT_INDEX_FILE": str(tmp_idx)}
     git_base = ["/usr/bin/git", "-c", "user.name=tower", "-c", "user.email=tower@invalid", "-c", "core.hooksPath=/dev/null"]
-    run_git = (lambda *a: T.as_job(repo_dir, [*git_base, *a], extra_env, check=True, timeout=300)) if readonly_index else (lambda *a: T.git(repo_dir, *a))
+    def run_git(*args, limit=4 << 20):
+        if readonly_index:
+            return T.as_job(repo_dir, [*git_base, *args], extra_env, check=True, timeout=300, limit=limit)
+        return T.git(repo_dir, *args, limit=limit)
+
     try:
         if tmp_idx is not None:
             tmp_idx.unlink(missing_ok=True)
@@ -262,16 +274,21 @@ def _pack_code(cur: dict, *, readonly_index: bool = False) -> tuple[bytes, dict,
         shots = T.security.artifact_names(repo_dir, cur.get("artifacts") or [], ARTIFACT_FILES, suffix=".png")
         if shots:
             run_git("reset", "-q", "tower-head", "--", *(f":(literal){p.as_posix()}" for p in shots))
-        payload = run_git("diff", "--cached", "--binary", "tower-head").stdout
-        names = [ln for ln in run_git("diff", "--cached", "--name-status", "tower-head").stdout.decode(errors="replace").splitlines() if ln.strip()]
+        limit = T.MAX_BUILD_CONTENT if shots else T.MAX_PAYLOAD
+        payload = run_git("diff", "--cached", "--binary", "tower-head", limit=limit).stdout
+        names = b""
+        if readonly_index:
+            names = run_git("diff", "--cached", "--name-status", "tower-head", limit=limit).stdout
+        with io.BytesIO(names) as lines:
+            changed = names.count(b"\n"), [line.rstrip(b"\n").decode(errors="replace") for line in islice(lines, 40)]
         payload, extra = T.security.pack_named_artifacts(repo_dir, shots, payload, T.MAX_BUILD_CONTENT, T.MAX_PAYLOAD) if shots else (payload, {})
-        return payload, extra, names
+        return payload, extra, changed
     finally:
         if tmp_idx is not None:
             tmp_idx.unlink(missing_ok=True)
 
 
-def _handoff_answer(cur: dict, base: Path, changed: list[str]) -> dict | None:
+def _handoff_answer(cur: dict, base: Path, changed: tuple[int, list[str]]) -> dict | None:
     if not cur.get("schema"):
         return None
     with T.security.open_regular_beneath(base, Path("schema.json")) as stream:
@@ -286,12 +303,12 @@ def _handoff_answer(cur: dict, base: Path, changed: list[str]) -> dict | None:
                     progress = stream.read(3000).decode(errors="replace").strip()
         except (OSError, ValueError):
             pass
-    auto = "\n".join([f"到期前自動交回半成品（已改 {len(changed)} 個檔）。", *changed[:40], *([f"\nprogress.md：\n{progress}"] if progress else [])])
+    auto = "\n".join([f"到期前自動交回半成品（已改 {changed[0]} 個檔）。", *changed[1], *([f"\nprogress.md：\n{progress}"] if progress else [])])
     str_or = lambda k, fb: existing[k] if isinstance(existing.get(k), str) and existing[k].strip() else fb
     blk = existing.get("blocked_by")
     defaults: dict[str, Any] = {
         "done": False, "notes": f"{existing['notes']}\n\n{auto}" if str_or("notes", "") else auto,
-        "summary": str_or("summary", f"到期前自動交回半成品（已改 {len(changed)} 個檔）"), "tests": str_or("tests", "not_run（到期前自動交回）"),
+        "summary": str_or("summary", f"到期前自動交回半成品（已改 {changed[0]} 個檔）"), "tests": str_or("tests", "not_run（到期前自動交回）"),
         "acceptance_report": existing["acceptance_report"] if isinstance(existing.get("acceptance_report"), list) else [],
         "blocked_by": blk if isinstance(blk, str) and blk not in ("", "none") else "more_work",
         "checks": existing["checks"] if existing.get("checks") in ("passed", "failed", "not_run") else "not_run",
@@ -311,16 +328,24 @@ def handoff_before_expiry(cur: dict) -> bool:
         try:
             payload, extra, changed = _pack_code(held, readonly_index=True)
             answer = _handoff_answer(held, Path(held["dir"]), changed)
-        except (OSError, ValueError, subprocess.SubprocessError, T.security.ArtifactLimit) as e:
+        except T.security.ArtifactLimit as e:
+            save_current({"handoff_at": None}, held)
+            T.log(f"到期前交回 {held['id']} 超過上限：{e}；縮小後仍可手動交回")
+            return False
+        except (OSError, ValueError, subprocess.SubprocessError) as e:
             T.log(f"到期前交回 {held['id']} 打包失敗：{e}")
             return False
         if len(payload) > T.MAX_PAYLOAD:
-            return bool(T.log(f"到期前交回 {held['id']} 改動過大（{len(payload)} bytes），略過"))
+            save_current({"handoff_at": None}, held)
+            T.log(f"到期前交回 {held['id']} 改動過大（{len(payload)} bytes），略過")
+            return False
         header = {"task": held["id"], "kind": held["kind"], "status": "done", "sha": held.get("sha"), "attempt": held["attempt"],
                   "host": T.host_id(), "seconds": round(time.time() - float(held["claimed_at"]), 1), "finished_at": T.now().isoformat(timespec="seconds"),
                   "partial_handover": True, "answer": answer, **extra, "log_bytes": len(payload), "log_sha256": hashlib.sha256(payload).hexdigest()}
         try:
-            T.submit(held["id"], held["lease"], T.seal(header, payload))
+            sealed = T.seal(header, payload)
+            check_lease(held)
+            T.submit(held["id"], held["lease"], sealed)
         except (T.Unauthorized, T.LeaseLost) as e:
             save_current({"lost": "unauthorized" if isinstance(e, T.Unauthorized) else "lease_lost"}, held)
             return True
@@ -329,7 +354,7 @@ def handoff_before_expiry(cur: dict) -> bool:
         T.remember(held["nonce"])
         save_current({"lost": "到期前已自動交回半成品"}, held)  # 留著工作目錄給 agent 下次 done／run 清
         T.write_status(agent_task=None, agent_done=int(T.read_json(T.STATUS).get("agent_done", 0)) + 1)
-        T.log(f"agent 到期前自動交回 {held['id']}（{len(changed)} 個檔，{len(payload)} bytes）")
+        T.log(f"agent 到期前自動交回 {held['id']}（{changed[0]} 個檔，{len(payload)} bytes）")
         return True
 
 
@@ -337,41 +362,60 @@ def agent_beat() -> int:
     """背景續租手上那張 agent 任務，到期前自動交回 code 半成品，直到交了、失效或超過上限。"""
     if not (cur := agent_current()):
         return 0
-    lock = (agent_dir() / f"{cur['id']}.{cur.get('attempt', 0)}.beat").open("w")
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        return 0
+    with (agent_dir() / f"{cur['id']}.{cur.get('attempt', 0)}.beat").open("w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return 0
+        return _beat_until_done(cur)
+
+
+def _beat_until_done(cur: dict) -> int:
     term = float(cur.get("lease_seconds") or 300)
     interval = min(T.HEARTBEAT_SECONDS, term / 3)
+
+    def renew() -> bool:
+        if lost := lease_lost(cur) or ("超過時限，放掉讓別人接" if time.time() - float(cur["claimed_at"]) > AGENT_MAX_SECONDS else ""):
+            save_current({"lost": lost}, cur, active_only=True)
+            return False
+        try:
+            asked, (code, reply) = time.time(), T.call_json("POST", f"/v1/tasks/{cur['id']}/heartbeat", lease=cur["lease"])
+        except T.Unauthorized:
+            save_current({"lost": "unauthorized"}, cur, active_only=True)
+            return False
+        except (OSError, subprocess.SubprocessError) as e:
+            T.log(f"heartbeat {cur['id']} 失敗（下次再試）：{e}")
+            return True
+        if code == 409:
+            save_current({"lost": reply.get("error") or "lease_lost"}, cur, active_only=True)
+            return False
+        if code == 200 and type(reply.get("lease_until")) in (int, float):
+            save_current({"until": asked + term}, cur, active_only=True)
+        return True
+
+    def renew_during_handoff(finished: threading.Event) -> None:
+        while not finished.wait(interval):
+            if not renew():
+                break
+
     while True:
         held = agent_current()
         ho = float(held["handoff_at"]) if held and given(held) and held.get("handoff_at") else None
         time.sleep(min(interval, max(5.0, ho - time.time())) if ho else interval)  # 交回沒成功就隔 5 秒再試，照樣續租，agent 還能自己 done
         halted(quiet=True)  # 停單時還沒交給 agent 的票在這裡收掉，下一行就停、不再續租
-        if lost := lease_lost(cur):  # 續租一直連不上或回 5xx 就收不到失效訊號：過了截止時間在這裡記下
-            save_current({"lost": lost}, cur)
-            return 0
-        if time.time() - float(cur["claimed_at"]) > AGENT_MAX_SECONDS:
-            save_current({"lost": "超過時限，放掉讓別人接"}, cur)
+        if not renew():
             return 0
         held = agent_current()
         if held and given(held) and (ho_val := held.get("handoff_at")) and time.time() >= float(ho_val):
-            if handoff_before_expiry(cur):
-                return 0
-        try:
-            asked, (code, reply) = time.time(), T.call_json("POST", f"/v1/tasks/{cur['id']}/heartbeat", lease=cur["lease"])
-        except T.Unauthorized:
-            save_current({"lost": "unauthorized"}, cur)
-            return 0
-        except (OSError, subprocess.SubprocessError) as e:
-            T.log(f"heartbeat {cur['id']} 失敗（下次再試）：{e}")
-            continue
-        if code == 409:
-            save_current({"lost": reply.get("error") or "lease_lost"}, cur)
-            return 0
-        if code == 200 and type(reply.get("lease_until")) in (int, float):  # 續成功才從送出請求起算往後推，連不上或 5xx 不推；核對過 id 和租約，晚到的舊回覆動不到重領的票
-            save_current({"until": asked + term}, cur)
+            finished = threading.Event()
+            worker = threading.Thread(target=renew_during_handoff, args=(finished,))
+            worker.start()
+            try:
+                if handoff_before_expiry(cur):
+                    return 0
+            finally:
+                finished.set()
+                worker.join()
 
 
 def task_exec(argv: list[str]) -> int:
@@ -424,9 +468,10 @@ def agent_done(argv: list[str]) -> int:
         return report_done("手上沒有 agent 任務", 1)
     with _submit_lock(cur) as slock:
         fcntl.flock(slock, fcntl.LOCK_EX)
-        cur = agent_current()
-        if not cur or not given(cur):
-            return report_done("手上沒有 agent 任務", 1)
+        held = agent_current()
+        if not held or not same_ticket(cur, held) or not given(held):
+            print("tower: 原本的任務已交回或已換單")
+            return 1
         base = Path(cur["dir"])
         if lost := lease_lost(cur):
             finish_agent(cur, remember_it=False)
@@ -456,7 +501,7 @@ def agent_done(argv: list[str]) -> int:
                     payload, extra, _ = _pack_code(cur)
                     header.update(extra)
                 except T.security.ArtifactLimit as e:
-                    print(f"tower: 截圖太多或太大（{e}），最多 {ARTIFACT_FILES} 張；刪掉一些再跑 done")
+                    print(f"tower: 交件超過上限（{e}），縮小改動或截圖再跑 done")
                     return 1
             else:
                 try:

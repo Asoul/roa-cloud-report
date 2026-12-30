@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import base64, getpass, hashlib, secrets
 import gzip, json, re, shlex
-import fcntl, os, shutil, tempfile
+import errno, fcntl, os, shutil, tempfile
 import signal, subprocess, sys, threading, time
 from contextlib import ExitStack, suppress
 from datetime import datetime, timedelta, timezone
@@ -142,11 +142,16 @@ def call(method: str, path: str, body: bytes | None = None, lease: str | None = 
             fh.flush()
             config += [f"data-binary = {curl_quote('@' + fh.name)}", 'header = "Content-Type: application/octet-stream"']
         if out:
-            config += [f"output = {curl_quote(str(out))}", f"max-filesize = {MAX_DOWNLOAD}"]
-        done = subprocess.run(["curl", "-q", "--proto", "=https", "-sS", "--max-time", str(timeout), "-w", "\n%{http_code}", "-K", "-"],
+            overhead = 2 * (os.statvfs(out.parent).f_frsize or 4096)
+            limit = min(MAX_DOWNLOAD, unpack.room(out.parent, overhead + 1) - overhead)
+            config += [f"output = {curl_quote(str(out))}", f"max-filesize = {limit}"]
+        cmd = ["curl", "-q", "--proto", "=https", "-sS", "--max-time", str(timeout), "-w", "\n%{http_code}", "-K", "-"]
+        done = subprocess.run(unpack.limited_download(cmd, limit) if out else cmd,
                               input=("\n".join(config) + "\n").encode(), capture_output=True, timeout=timeout + 15)
     text, _, code = done.stdout.rpartition(b"\n")
     if done.returncode:
+        if out and done.returncode in (23, 63, -signal.SIGXFSZ) and limit < MAX_DOWNLOAD:
+            raise OSError(errno.ENOSPC, "下載會用掉磁碟保留空間")
         raise OSError(f"{method} {path}: curl {done.returncode} {done.stderr.decode(errors='replace')[:200]}")
     if int(code or 0) == 401 and path != "/v1/enroll":
         raise Unauthorized("Tower 不認這把 key（被撤、過期，或還沒報到）")
@@ -294,21 +299,23 @@ def fetch_tree(task_id: str, lease: str, body: dict, work: Path, check_lease=lam
             raise Rejected(f"快照描述不對：{item}")
         archive, cipher = work / f"{sha}.tar.gz", sealed.get(sha)  # 封存的：下載密文、用這台的私鑰解開，再比對 Mini 簽的明文雜湊
         got = work / f"{sha}.age" if cipher else archive
-        check_lease()  # 每份下載前都問：已失去租約或隔離就不下載這一份。解開後的授權、快照的 Git 指令各自再問
-        unpack.room(work)
-        code, text = call("GET", f"/v1/tasks/{task_id}/files/{cipher or sha}", lease=lease, out=got, timeout=600)
-        if code == 409:
-            raise LeaseLost("下載快照時租約沒了")
-        if code != 200 or security.tool_hash(got)[0] != (cipher or sha):
-            raise OSError(f"下載快照 {sha[:12]} 失敗或內容不合（HTTP {code}）")
-        if cipher:
-            check_lease()  # 下載可能很久：下載中失效就不開解密的程序
-            done = subprocess.run(["age", "-d", "-i", str(SNAPSHOT_KEY), "-o", str(archive), str(got)], capture_output=True, timeout=600)
-            got.unlink()
-            if done.returncode or security.tool_hash(archive)[0] != sha:
-                raise OSError(f"快照 {sha[:12]} 解不開或解開後內容不合")
-        unpack.snapshot(archive, (repo_dir / where).resolve() if where != "." else repo_dir, budget, Rejected)
-        archive.unlink()
+        with unpack.staging_lock():
+            check_lease()  # 每份下載前都問：已失去租約或隔離就不下載這一份。解開後的授權、快照的 Git 指令各自再問
+            unpack.room(work)
+            code, text = call("GET", f"/v1/tasks/{task_id}/files/{cipher or sha}", lease=lease, out=got, timeout=600)
+            if code == 409:
+                raise LeaseLost("下載快照時租約沒了")
+            if code != 200 or security.tool_hash(got)[0] != (cipher or sha):
+                raise OSError(f"下載快照 {sha[:12]} 失敗或內容不合（HTTP {code}）")
+            if cipher:
+                check_lease()  # 下載可能很久：下載中失效就不開解密的程序
+                unpack.room(work, got.stat().st_size + 2 * (os.statvfs(work).f_frsize or 4096))
+                done = subprocess.run(["age", "-d", "-i", str(SNAPSHOT_KEY), "-o", str(archive), str(got)], capture_output=True, timeout=600)
+                got.unlink()
+                if done.returncode or security.tool_hash(archive)[0] != sha:
+                    raise OSError(f"快照 {sha[:12]} 解不開或解開後內容不合")
+            unpack.snapshot(archive, (repo_dir / where).resolve() if where != "." else repo_dir, budget, Rejected)
+            archive.unlink()
     repo_dir.mkdir(parents=True, exist_ok=True)
     if security.is_native_workspace(work) and (user := security.native_user()) is not None:
         check_lease()
@@ -324,11 +331,11 @@ def as_job(repo_dir: Path, argv: list[str], extra_env: dict, tools: Path | None 
     (check := getattr(TASK, "check", lambda: None))()  # 租約或隔離已知失效就丟例外：快照的 Git、toolchain、xcresult 一支都不再開
     cmd, env = security.job_command(HOME, repo_dir, argv, extra_env, tools)
     check()
-    return subprocess.run(cmd, env=env, cwd=repo_dir, capture_output=True, **run)
+    return security.bounded_run(cmd, env=env, cwd=repo_dir, **run)
 
 
-def git(repo_dir: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess:
-    return as_job(repo_dir, ["/usr/bin/git", "-c", "user.name=tower", "-c", "user.email=tower@invalid", "-c", "core.hooksPath=/dev/null", *args], {}, check=check, timeout=300)
+def git(repo_dir: Path, *args: str, check: bool = True, limit: int = 4 << 20) -> subprocess.CompletedProcess:
+    return as_job(repo_dir, ["/usr/bin/git", "-c", "user.name=tower", "-c", "user.email=tower@invalid", "-c", "core.hooksPath=/dev/null", *args], {}, check=check, timeout=300, limit=limit)
 
 
 def git_snapshot(repo_dir: Path, message: str) -> None:

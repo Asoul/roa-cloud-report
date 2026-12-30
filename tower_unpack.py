@@ -1,9 +1,11 @@
-"""解開快照和工具包，以及一張票的大小、檔數、路徑和磁碟上限。從 tower.py、tower_security.py 拆出來（檔案行數上限），不單獨執行。
+"""解開快照和工具包、打包程式改動，管一張票的大小、檔數、路徑和磁碟上限。從 tower.py、tower_security.py 拆出來（檔案行數上限），不單獨執行。
 要和它們放同一個目錄，tower.py 啟動時載入。上限都是我們加的，不是 Asoul 說的：避免一包就把 VM 的磁碟塞滿，連狀態和收尾都寫不進去。"""
 from __future__ import annotations
 
-import errno, fcntl, os, pwd, re, shutil, stat, subprocess, sys, tarfile, zipfile
+import errno, fcntl, io, os, pwd, re, shutil, stat, subprocess, sys, tarfile, zipfile
 from contextlib import contextmanager
+from functools import partial
+from itertools import islice
 from pathlib import Path, PurePosixPath
 from typing import cast
 
@@ -183,6 +185,35 @@ def snapshot(archive: Path, dest: Path, budget: Budget, refused: type[Exception]
             tar.extractall(dest, members=checked_members())
     except tarfile.TarError as e:
         raise refused(f"快照不安全、損毀或太大：{e}") from e
+
+
+def pack_code(tower, cur: dict, max_files: int, *, readonly_index: bool) -> tuple[bytes, dict, tuple[int, list[str]]]:
+    """收 tower-head 之後的改動與選填 PNG。自動交回在沙盒裡另建索引，不碰 .git/index，也不讓 runner 複製任務放的連結。"""
+    repo = Path(cur["repo"])
+    index = Path(cur["dir"]).resolve() / "job-tmp" / f"handoff-{os.getpid()}.index" if readonly_index else None
+    git = partial(tower.git, repo, index=index)
+    try:
+        if index is not None:
+            index.unlink(missing_ok=True)
+            git("read-tree", "tower-head")
+        git("add", "-A")
+        shots = tower.security.artifact_names(repo, cur.get("artifacts") or [], max_files, suffix=".png")
+        if shots:
+            git("reset", "-q", "tower-head", "--", *(f":(literal){p.as_posix()}" for p in shots))
+        limit = tower.MAX_BUILD_CONTENT if shots else tower.MAX_PAYLOAD
+        payload = git("diff", "--cached", "--binary", "tower-head", limit=limit).stdout
+        changed: tuple[int, list[str]] = (0, [])
+        if readonly_index:
+            names = git("diff", "--cached", "--name-status", "tower-head", limit=limit).stdout
+            with io.BytesIO(names) as lines:
+                changed = names.count(b"\n"), [line.rstrip(b"\n").decode(errors="replace") for line in islice(lines, 40)]
+        extra = {}
+        if shots:
+            payload, extra = tower.security.pack_named_artifacts(repo, shots, payload, tower.MAX_BUILD_CONTENT, tower.MAX_PAYLOAD)
+        return payload, extra, changed
+    finally:
+        if index is not None:
+            index.unlink(missing_ok=True)
 
 
 def _in_usr(name: str) -> str:

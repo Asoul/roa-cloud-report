@@ -7,7 +7,6 @@ from __future__ import annotations
 import base64
 import fcntl
 import hashlib
-import io
 import json
 import os
 import re
@@ -16,9 +15,8 @@ import subprocess
 import sys
 import threading
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from datetime import datetime, timedelta
-from itertools import islice
 from pathlib import Path
 from typing import Any
 
@@ -79,8 +77,7 @@ def save_current(cur: dict | None, same: dict | None = None, *, active_only: boo
     with current.with_suffix(".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if same is not None:
-            held = agent_current()
-            if not held or not same_ticket(same, held) or (active_only and held.get("lost")):
+            if not (held := agent_current()) or not same_ticket(same, held) or (active_only and held.get("lost")):
                 return False
             if cur is None:
                 shutil.rmtree(held["dir"], ignore_errors=True)
@@ -255,37 +252,7 @@ def _submit_lock(cur: dict):
 
 
 def _pack_code(cur: dict, *, readonly_index: bool = False) -> tuple[bytes, dict, tuple[int, list[str]]]:
-    """收 tower-head 之後的改動（與選填 PNG 截圖）。readonly_index 在沙盒裡從 tower-head 另建索引，不碰 .git/index；runner 不自己複製，免得跟著任務放的連結讀寫沙盒外的檔。"""
-    repo_dir, extra_env, tmp_idx = Path(cur["repo"]), {}, None
-    if readonly_index:
-        tmp_idx = Path(cur["dir"]).resolve() / "job-tmp" / f"handoff-{os.getpid()}.index"
-        extra_env = {"GIT_INDEX_FILE": str(tmp_idx)}
-    git_base = ["/usr/bin/git", "-c", "user.name=tower", "-c", "user.email=tower@invalid", "-c", "core.hooksPath=/dev/null"]
-    def run_git(*args, limit=4 << 20):
-        if readonly_index:
-            return T.as_job(repo_dir, [*git_base, *args], extra_env, check=True, timeout=300, limit=limit)
-        return T.git(repo_dir, *args, limit=limit)
-
-    try:
-        if tmp_idx is not None:
-            tmp_idx.unlink(missing_ok=True)
-            run_git("read-tree", "tower-head")
-        run_git("add", "-A")
-        shots = T.security.artifact_names(repo_dir, cur.get("artifacts") or [], ARTIFACT_FILES, suffix=".png")
-        if shots:
-            run_git("reset", "-q", "tower-head", "--", *(f":(literal){p.as_posix()}" for p in shots))
-        limit = T.MAX_BUILD_CONTENT if shots else T.MAX_PAYLOAD
-        payload = run_git("diff", "--cached", "--binary", "tower-head", limit=limit).stdout
-        names = b""
-        if readonly_index:
-            names = run_git("diff", "--cached", "--name-status", "tower-head", limit=limit).stdout
-        with io.BytesIO(names) as lines:
-            changed = names.count(b"\n"), [line.rstrip(b"\n").decode(errors="replace") for line in islice(lines, 40)]
-        payload, extra = T.security.pack_named_artifacts(repo_dir, shots, payload, T.MAX_BUILD_CONTENT, T.MAX_PAYLOAD) if shots else (payload, {})
-        return payload, extra, changed
-    finally:
-        if tmp_idx is not None:
-            tmp_idx.unlink(missing_ok=True)
+    return T.unpack.pack_code(T, cur, ARTIFACT_FILES, readonly_index=readonly_index)
 
 
 def _handoff_answer(cur: dict, base: Path, changed: tuple[int, list[str]]) -> dict | None:
@@ -294,15 +261,11 @@ def _handoff_answer(cur: dict, base: Path, changed: tuple[int, list[str]]) -> di
     with T.security.open_regular_beneath(base, Path("schema.json")) as stream:
         schema = json.load(stream)
     existing, progress = {}, ""
-    for fname in ("answer.json", "progress.md"):
-        try:
-            with T.security.open_regular_beneath(base, Path(fname)) as stream:
-                if fname == "answer.json" and isinstance(parsed := json.load(stream), dict):
-                    existing = parsed
-                elif fname == "progress.md":
-                    progress = stream.read(3000).decode(errors="replace").strip()
-        except (OSError, ValueError):
-            pass
+    with suppress(OSError, ValueError), T.security.open_regular_beneath(base, Path("answer.json")) as stream:
+        if isinstance(parsed := json.load(stream), dict):
+            existing = parsed
+    with suppress(OSError, ValueError), T.security.open_regular_beneath(base, Path("progress.md")) as stream:
+        progress = stream.read(3000).decode(errors="replace").strip()
     auto = "\n".join([f"到期前自動交回半成品（已改 {changed[0]} 個檔）。", *changed[1], *([f"\nprogress.md：\n{progress}"] if progress else [])])
     str_or = lambda k, fb: existing[k] if isinstance(existing.get(k), str) and existing[k].strip() else fb
     blk = existing.get("blocked_by")
@@ -468,8 +431,7 @@ def agent_done(argv: list[str]) -> int:
         return report_done("手上沒有 agent 任務", 1)
     with _submit_lock(cur) as slock:
         fcntl.flock(slock, fcntl.LOCK_EX)
-        held = agent_current()
-        if not held or not same_ticket(cur, held) or not given(held):
+        if not (held := agent_current()) or not same_ticket(cur, held) or not given(held):
             print("tower: 原本的任務已交回或已換單")
             return 1
         base = Path(cur["dir"])

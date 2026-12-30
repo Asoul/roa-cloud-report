@@ -334,8 +334,10 @@ def as_job(repo_dir: Path, argv: list[str], extra_env: dict, tools: Path | None 
     return security.bounded_run(cmd, env=env, cwd=repo_dir, **run)
 
 
-def git(repo_dir: Path, *args: str, check: bool = True, limit: int = 4 << 20) -> subprocess.CompletedProcess:
-    return as_job(repo_dir, ["/usr/bin/git", "-c", "user.name=tower", "-c", "user.email=tower@invalid", "-c", "core.hooksPath=/dev/null", *args], {}, check=check, timeout=300, limit=limit)
+def git(repo_dir: Path, *args: str, check: bool = True, limit: int = 4 << 20, index: Path | None = None) -> subprocess.CompletedProcess:
+    env = {"GIT_INDEX_FILE": str(index)} if index is not None else {}
+    argv = ["/usr/bin/git", "-c", "user.name=tower", "-c", "user.email=tower@invalid", "-c", "core.hooksPath=/dev/null", *args]
+    return as_job(repo_dir, argv, env, check=check, timeout=300, limit=limit)
 
 
 def git_snapshot(repo_dir: Path, message: str) -> None:

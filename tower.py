@@ -73,6 +73,7 @@ LEASE_RE = re.compile(r"\A[A-Za-z0-9._-]{1,200}\Z")
 SHA = re.compile(r"\A[0-9a-f]{64}\Z")
 UPDATE_LEVEL = 2  # claim 帶的 client.update：2 = 更新清單裡沒見過的檔名，Mini 簽章與雜湊都對就裝（Worker 的 GET /v1/clients 給部署前檢查）
 UPDATE_NOW = threading.Event()  # Tower 回 update_required（沒帶快照公鑰）時設，Chores 立刻看一次更新清單
+BUSY_LOAD_PER_CORE, BUSY = 12, threading.Event()  # 每核負載上限（取值理由見 busy()）；上一次領單時是否忙，變了才寫 log
 TASK = threading.local()  # check：這條執行緒手上 test／build 或 agent 準備時的 check_lease。別的執行緒（模擬器預備）沒有
 
 
@@ -633,6 +634,18 @@ def snapshot_recipient() -> str:
     return recipient
 
 
+def busy() -> bool:
+    """Mac 的 1 分鐘負載超過核數 × BUSY_LOAD_PER_CORE：領單帶 client.busy，Tower 就不派要模擬器的 test／build，留給別台或等負載降下來。每核 12 是我們加的，不是 Asoul 說的（roa-workspace Dashboard issue 4850）：Grok Mac 6 核在 tower-setup 量到的 1 分鐘負載中位 63、九成在 120 以下，「不超過核數」會擋掉 96% 的時候；模擬器票紅的 5 張都在 79.5 以上，過的 63、68 在下面。"""
+    try:
+        load, limit = os.getloadavg()[0], BUSY_LOAD_PER_CORE * (os.cpu_count() or 1)
+    except OSError:
+        return False
+    if (now := PLATFORM == "macos" and load > limit) != BUSY.is_set():
+        (BUSY.set if now else BUSY.clear)()
+        log(f"1 分鐘負載 {load:.1f}{' 超過' if now else ' 降到'} {limit}{'，先不領模擬器票' if now else ' 以下，恢復領模擬器票'}")
+    return now
+
+
 def claim(kinds: tuple) -> tuple[dict, dict | None]:
     """領一張 kinds 裡的：回傳 (Tower 的回覆, 任務)，喊停或沒任務時任務是 None。任務的 id、lease 已是驗過格式的字串。"""
     renew_if_due()
@@ -642,7 +655,7 @@ def claim(kinds: tuple) -> tuple[dict, dict | None]:
     except (OSError, subprocess.SubprocessError) as e:  # 沒有公鑰只領得到沒封存的任務，其他照常
         log(f"快照公鑰：{e}")
     installed = ME.resolve().parent == HOME.resolve() and not os.environ.get("TOWER_NO_UPDATE")
-    payload["client"] = {"code": code_hash(), "update": UPDATE_LEVEL if installed else 0, "desktop": bool(security.desktop_user(ME))}
+    payload["client"] = {"code": code_hash(), "update": UPDATE_LEVEL if installed else 0, "desktop": bool(security.desktop_user(ME)), **({"busy": True} if busy() else {})}
     if security.desktop_unsettled() or (kinds == AGENT_KINDS and read_json(STATUS).get("state") == "halted"):
         return ({"wait": 15} if kinds == AGENT_KINDS else {"wait": 0, "reason": "desktop_unsettled"}), None
     asked, (code, reply) = time.monotonic(), call_json("POST", "/v1/claim", payload)

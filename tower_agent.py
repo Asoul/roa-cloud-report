@@ -278,7 +278,7 @@ def _handoff_answer(cur: dict, base: Path, changed: list[str]) -> dict | None:
     }
     props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
     out = {k: v for k, v in {**existing, **defaults}.items() if not props or k in props}
-    return out if check_answer(out, schema) is None else None
+    return out if _check_handoff_answer(out, schema) is None else None
 
 
 def awaiting_model(cur: dict) -> bool:  # init 核對、到期前交回和 done 共用；缺 tower_runs.py 時兩個交件出口仍查回執
@@ -356,11 +356,11 @@ def agent_beat() -> int:
 
 def task_exec(argv: list[str], *, ticket: str = "", **options) -> int:
     def refused() -> int:
-        return print("tower: task-exec 需要有效租約、快照工作目錄及指令", file=sys.stderr) or 2
+        return print("tower: task-exec 需要交給你的有效租約、快照工作目錄及指令", file=sys.stderr) or 2
 
     halted(quiet=True)
     cur = agent_current()
-    if not argv or not cur or not given(cur) or lease_lost(cur) or not cur.get("repo") or (ticket and ticket != f"{cur['id']}.{cur['attempt']}"):
+    if not argv or not cur or not given(cur) or lease_lost(cur) or not cur.get("repo") or ((ticket or (cur.get("run") or {}).get("via") == "claude") and ticket != f"{cur['id']}.{cur['attempt']}"):  # 同 done：巢狀 Claude 的票只收這份租約的 MCP 呼叫
         return refused()
     repo = Path(cur["repo"])
     try:  # 用領單時驗過的清單，快取被擠掉就重裝
@@ -376,7 +376,7 @@ def task_exec(argv: list[str], *, ticket: str = "", **options) -> int:
     return subprocess.run(cmd, cwd=repo, env=outer, **options).returncode
 
 
-def check_answer(answer, schema: dict) -> str | None:  # 核對最外層物件、required 和 enum，正確回 None
+def _check_handoff_answer(answer, schema: dict) -> str | None:  # 到期前自動交回只核對最外層物件、required 和 enum
     if not isinstance(answer, dict):
         return "answer.json 要是一個 JSON 物件"
     for key in schema.get("required") or []:
@@ -426,7 +426,7 @@ def agent_done(argv: list[str], *, delegate: dict | None = None) -> int:
                 except (OSError, ValueError) as e:
                     print(f"tower: 讀不到 {base / 'answer.json'}（{e}），寫好再跑 done")
                     return 1
-                if wrong := check_answer(answer, schema):
+                if wrong := T.unpack.answer_problem(answer, schema):
                     print(f"tower: {wrong}，改好再跑 done")
                     return 1
             if cur.get("repo"):

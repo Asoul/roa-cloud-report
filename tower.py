@@ -889,7 +889,7 @@ def enroll(args: list[str]) -> int:
         print(f"tower: 注意：這台是 {PLATFORM}，但 key 只准 {reply.get('platforms')}，領不到任務。", file=sys.stderr)
     if not reply.get("kinds"):
         spare = f"這張 token 還能給 {reply['uses_left']} 台用。" if reply.get("uses_left") else "這張 token 用完了，不要轉給別人。"
-        print(f"這把 key 只回報用量、不領工作，不用執行 run。{spare}下一步：`{sys.executable} ~/.claude/cloud-inbox/report.py send`。")
+        print(f"這把 key 只回報用量、不領工作，不用執行 run。{spare}下一步：照 {URL}/report 第 3 步執行 `{sys.executable} {Path(os.environ.get('CLOUD_INBOX_HOME') or Path.home() / '.claude/cloud-inbox') / 'report.py'} send`。")  # 回報目錄同 report.py 的 HOME
     elif (ME.parent / "tower_agent.py").exists():
         print(f"下一步：{agent().again()}。")
     return 0

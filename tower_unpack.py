@@ -1,4 +1,4 @@
-"""解開快照和工具包，以及一張票的大小、檔數、路徑和磁碟上限。從 tower.py、tower_security.py 拆出來（檔案行數上限），不單獨執行。
+"""解開快照和工具包、核對交件回答，管理一張票的大小、檔數、路徑和磁碟上限。從 tower.py、tower_security.py 拆出來（檔案行數上限），不單獨執行。
 要和它們放同一個目錄，tower.py 啟動時載入。上限都是我們加的，不是 Asoul 說的：避免一包就把 VM 的磁碟塞滿，連狀態和收尾都寫不進去。"""
 from __future__ import annotations
 
@@ -55,6 +55,41 @@ def overflow(work: Path, log: Path) -> str:
     except OSError as e:
         return e.strerror if e.errno == errno.ENOSPC and e.strerror else str(e)
     return ""
+
+
+ANSWER_TYPES = {"object": dict, "array": list, "string": str, "boolean": bool, "integer": int, "number": (int, float)}
+
+
+def answer_problem(answer, schema: dict) -> str | None:
+    """送出前按 Mini check_answer 支援的 schema 欄位核對，回報第一個錯誤的位置。"""
+    if not isinstance(answer, dict):
+        return "answer.json 要是一個 JSON 物件"
+    return _answer_problem(answer, schema, "answer.json")
+
+
+def _answer_problem(value, schema: dict, where: str) -> str | None:
+    kind = schema.get("type")
+    if kind in ANSWER_TYPES and (not isinstance(value, ANSWER_TYPES[kind])
+                                 or (kind in ("integer", "number") and isinstance(value, bool))):
+        return f"{where} 要是 {kind}"
+    if "enum" in schema and value not in schema["enum"]:
+        return f"{where} 要是 {schema['enum']} 之一"
+    if isinstance(value, dict):
+        props = schema.get("properties") or {}
+        for key in schema.get("required") or []:
+            if key not in value:
+                return f"{where} 少了 {key}"
+        for key, item in value.items():
+            if key in props:
+                if wrong := _answer_problem(item, props[key], f"{where}.{key}"):
+                    return wrong
+            elif schema.get("additionalProperties") is False:
+                return f"{where} 多了 {key}"
+    if isinstance(value, list) and isinstance(items := schema.get("items"), dict):
+        for index, item in enumerate(value):
+            if wrong := _answer_problem(item, items, f"{where}[{index}]"):
+                return wrong
+    return None
 
 
 def snapshot(archive: Path, dest: Path, budget: Budget, refused: type[Exception]) -> None:

@@ -48,15 +48,17 @@ def read_output(stream, pending):
 
 
 def write_input(stream, claude):
-    """Record failure before closing stdin. close() clears proc before it interrupts a blocked write."""
+    """Record a failed first message before closing stdin; an interjection Claude no longer reads stays unread and the turn settles from its output. close() clears proc before it interrupts a blocked write."""
+    first = True
     with contextlib.suppress(OSError), stream:
         try:
             while (data := claude.inbox.get()) is not None:
                 if not claude.tower.agent().lease_lost(claude.cur):
                     stream.write(data)
                     stream.flush()
+                first = False
         finally:
-            claude.input_failed = claude.proc is not None
+            claude.input_failed = first and claude.proc is not None
 
 
 class Claude:

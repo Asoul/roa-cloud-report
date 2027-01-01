@@ -10,7 +10,7 @@
 
 ## 1. 安裝（一次）
 
-這一步在有 Claude Code 的環境安裝一般回報 hook（HQ 專用測試機跳過，見上一節）。這頁和 `install.sh` 都由 Tower 發。下載後用收到的那句話核對 SHA-256，符合才執行。若不合，可能剛換版，停下不要執行，回報給發送者或主串「雜湊不合，請重拿一句」。
+這一步在有 Claude Code 的環境安裝一般回報 hook（HQ 專用測試機跳過，見上一節）。核對雜湊、不合或連不到網址時的處理、依賴、runner 清單、安裝鎖和換檔順序都照 `{{TOWER_URL}}/start` 第 1 節（[公開版](https://github.com/Asoul/roa-cloud-report/blob/main/START.md#1-安裝一次)），安裝輸出的最後一行是「裝好了」才繼續。
 
 ```sh
 curl -fsSL {{TOWER_URL}}/install.sh -o ~/roa-install.sh &&
@@ -18,7 +18,7 @@ python3 -c 'import hashlib,sys; h=hashlib.sha256(open(sys.argv[1],"rb").read()).
 sh ~/roa-install.sh {{TOWER_URL}}
 ```
 
-依賴、runner 清單、安裝鎖和換檔順序見 `{{TOWER_URL}}/start` 第 1 節（[公開版](https://github.com/Asoul/roa-cloud-report/blob/main/START.md#1-安裝一次)）。一次性雲端 Mac 沒設 `TOWER_JOB_USER` 時，即使只回報，也會執行 `tower.py job-user`，嘗試建立任務帳號並設定該帳號的 Git 信任目錄。有 Claude Code 時會安裝 `Stop` 和 `SessionEnd` hook 啟用一般回報，每輪結束在背景送一次新增的部分。最後一行是「裝好了」才繼續。連不到網址時，跟人說一聲就停，可能是網路白名單沒有 Tower 的網域。
+一次性雲端 Mac 沒設 `TOWER_JOB_USER` 時，即使只回報，也會執行 `tower.py job-user`，嘗試建立任務帳號並設定該帳號的 Git 信任目錄。
 
 ## 2. 報到（一次）
 
@@ -29,7 +29,7 @@ sh ~/roa-install.sh {{TOWER_URL}}
 
 ## 3. 立刻送一次
 
-一般回報用 `python3 ~/.claude/cloud-inbox/report.py send` 送出，再用 `python3 ~/.claude/cloud-inbox/report.py status | tail -3` 看最近三行。`CLOUD_INBOX_HOME` 未設或空字串時，`send`、`retry` 和 `status` 都用 `~/.claude/cloud-inbox` 的網址、進度和紀錄。自訂目錄時，照 `{{TOWER_URL}}/start` 第 1 節備妥回報器和網址，兩道指令的程式路徑都換成 `"$CLOUD_INBOX_HOME/report.py"`。跨工作目錄執行時，用相同的絕對路徑設定，讓手動傳送、hook 和背景 `loop` 共用進度。沒有進度時從頭送，之後只送新增的。`sent …` 表示該包送達。若看到 `HTTP 429`，是暫存滿了、等 Mini 收，`report.py retry` 會在背景每 10 到 15 分鐘接著送，最多 72 小時，不用留在這裡等。其他 `upload 失敗` 就回報那一行（不含 key）。送達或已排定補送時，說明回報已裝好和傳送狀態，回到原本的工作，**不用執行 `tower.py run`**。
+一般回報用 `python3 ~/.claude/cloud-inbox/report.py send` 送出，再用 `python3 ~/.claude/cloud-inbox/report.py status | tail -3` 看最近三行。回報目錄在 `CLOUD_INBOX_HOME` 未設或空字串時是 `~/.claude/cloud-inbox`，否則是它指定的目錄。`send`、`retry` 和 `status` 都用這個目錄的進度（`state.json`）、紀錄（`report.log`）和改帶報到 key 的驗證狀態（`auth`）。網址先取 `CLOUD_INBOX_URL`，沒設才讀該目錄的 `url`。自訂目錄時，兩道指令的程式路徑都換成 `"$CLOUD_INBOX_HOME/report.py"`。每次照第 1 步安裝後，從預設安裝位置複製新版 `report.py` 和 `tower_security.py` 到該目錄，確認網址指向同一站，保留原 `state.json` 接續進度。跨工作目錄執行時，用相同的絕對路徑設定，讓手動傳送、hook 和背景 `loop` 共用進度。沒有進度時從頭送，之後只送新增的。`send` 結束碼 0 可能是已送達、沒有新增資料，或前一次還在送而略過，以紀錄裡的 `sent …`（該包送達）為準。若看到 `HTTP 429`，是暫存滿了、等 Mini 收，`report.py retry` 會在背景每 10 到 15 分鐘接著送，最多 72 小時，不用留在這裡等。其他 `upload 失敗` 就回報那一行（不含 key）。送達或已排定補送時，說明回報已裝好和傳送狀態，回到原本的工作，**不用執行 `tower.py run`**。
 
 ## 另一台雲端機器要回報時
 

@@ -51,6 +51,7 @@ AGENT_KINDS = ("code", "review", "research")  # 要 agent 動腦：run 領到就
 ME = Path(__file__).resolve()
 MAX_PAYLOAD = 30 * 1024 * 1024  # 成果一包最大 32 MiB（Tower 的 MAX_BYTES），留給 header 和加密
 MAX_DOWNLOAD = 64 * 1024 * 1024  # 下載的一個檔最大（Tower 的 MAX_SNAPSHOT）
+RESULT_PART_BYTES, RESULT_PART_COUNT = 16 * 1024 * 1024, 8
 MAX_BUILD_CONTENT, MAX_BUILD_FILES = 128 * 1024 * 1024, 4096
 PLATFORM = os.environ.get("TOWER_PLATFORM") or ("macos" if sys.platform == "darwin" else "linux")  # 測試用 TOWER_PLATFORM 換
 SIM_DEVICE = "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro"  # 同 Mini（omni Spec/ios-apps.md「模擬器」）
@@ -176,16 +177,7 @@ def call_json(method: str, path: str, payload: dict | None = None, lease: str | 
 
 
 def signed_by_mini(message: bytes, sig: bytes) -> bool:
-    """MINI_SIGNING_KEY 對 message 的 Ed25519 簽章對不對；本機 openssl 壞了丟 OSError（不能當成簽章不對）。"""
-    with tempfile.TemporaryDirectory(dir=HOME) as tmp:
-        Path(tmp, "key.pem").write_text(MINI_SIGNING_KEY)
-        Path(tmp, "msg").write_bytes(message)
-        Path(tmp, "sig").write_bytes(sig)
-        done = subprocess.run([OPENSSL, "pkeyutl", "-verify", "-pubin", "-inkey", "key.pem", "-rawin", "-in", "msg", "-sigfile", "sig"],
-                              cwd=tmp, capture_output=True, timeout=30)
-    if done.returncode and b"Signature Verification Failure" not in done.stdout:
-        raise OSError("openssl 無法驗簽（需 OpenSSL 3+）：" + done.stderr.decode(errors="replace")[:200])
-    return not done.returncode
+    return unpack.signed_by_mini(HOME, OPENSSL, MINI_SIGNING_KEY, message, sig)
 
 
 def verify(task_id: str, envelope: str, account: str, kinds: tuple) -> tuple[dict, dict]:
@@ -340,7 +332,8 @@ def git_snapshot(repo_dir: Path, message: str) -> None:
     git(repo_dir, "commit", "-q", "--allow-empty", "--no-verify", "-m", message)
 
 
-def run_ci_test(task_id: str, lease: str, body: dict, attempt: int, lease_seconds: float = 300, lease_until: float = float("inf"), *, retired: bool = False, nonce: str | None = None) -> dict:
+def run_ci_test(task_id: str, lease: str, body: dict, attempt: int, lease_seconds: float = 300, lease_until: float = float("inf"), *,
+                retired: bool = False, nonce: str | None = None, native_batch: bool = False) -> dict:
     files, command, timeout = body.get("files"), body.get("command") or xcodebuild_command(body.get("xcodebuild")), body.get("timeout")
     env_extra, artifacts, fail_artifacts, procs, sent, result, cleanup_error = body.get("env") or {}, body.get("artifacts"), body.get("fail_artifacts"), [], False, {}, None
 
@@ -374,8 +367,15 @@ def run_ci_test(task_id: str, lease: str, body: dict, attempt: int, lease_second
                     or not isinstance(body.get("repo"), str) or not NAME.match(body["repo"])
                     or any(x is not None and not (isinstance(x, list) and x and all(safe_glob(p) for p in x)) for x in (artifacts, fail_artifacts))):
                 raise Rejected("test／build 內容不對")
+            parts = body.get("artifact_parts")
+            if parts is not None and (type(parts) is not int or not 1 <= parts <= RESULT_PART_COUNT or not artifacts):
+                raise Rejected("分段成果需要列出產物與分段上限")
             desktop = body.get("desktop") is True
-            job_user = security.desktop_user(ME) if desktop else security.native_user()  # 沿用領單時的帳號判定，帳號不見或不合格就放回重派
+            requires_reset = native_batch or parts is not None
+            # Resolve the job account once. A missing account must not fall back to the ordinary sandbox for a native batch.
+            job_user = security.desktop_user(ME) if desktop or requires_reset else security.native_user()
+            if requires_reset and not native_batch_ready(job_user):
+                raise Unready("同機續批與分段成果需要可重置任務帳號的一次性 Mac")
             beat.start()  # 等別的安裝放桌面的鎖、開桌面、開模擬器都可能超過租約，一開始就續租
             if (desktop or body.get("sim")) and not job_user:
                 raise Unready("開桌面需要自建的任務帳號、tower_agent.py 和 tower_desktop.py" if desktop else "這台沒有任務帳號（TOWER_JOB_USER），不做模擬器任務")
@@ -438,7 +438,14 @@ def run_ci_test(task_id: str, lease: str, body: dict, attempt: int, lease_second
             if (want := artifacts if status == "passed" else fail_artifacts if status == "failed" else None) is not None:
                 try:
                     if status == "passed" or security.artifact_names(repo_dir, want, MAX_BUILD_FILES):
-                        tail, extra = pack_artifacts(repo_dir, want, tail)
+                        tail, extra = (pack_artifacts(repo_dir, want, tail, max_payload=parts * RESULT_PART_BYTES)
+                                       if parts else pack_artifacts(repo_dir, want, tail))
+                        if parts and extra.get("artifacts"):
+                            extra["result_parts"] = unpack.upload_result_parts(
+                                tail, RESULT_PART_BYTES, seal=age_seal, check_lease=check_lease, refused=Rejected,
+                                put=lambda index, data: call("PUT", f"/v1/tasks/{task_id}/result-parts/{index}", data, lease),
+                            )
+                            tail = b""
                 except ArtifactLimit:
                     status, extra = ("too_large", extra) if status == "passed" else (status, {**extra, "fail_artifacts_omitted": "too_large"})
             header = {"task": task_id, "repo": body["repo"], "sha": body.get("sha"), "status": status, "exit_code": code, "seconds": round(time.monotonic() - began, 1),
@@ -447,7 +454,7 @@ def run_ci_test(task_id: str, lease: str, body: dict, attempt: int, lease_second
                       **({"sim": {"from": sim.source, "seconds": sim.seconds}} if sim else {}),
                       **({"xcresult": xcresults(repo_dir, began, **({"extra_env": xenv} if xenv else {}))} if PLATFORM == "macos" else {})}
             result = {"header": header, "log": tail, "stop": beat.stop or retired, "sent": False}
-            if retired and security.desktop_modules(ME):
+            if retired and not requires_reset and security.desktop_modules(ME):
                 sent = result["sent"] = agent().desktop_module().deliver_single_use(task_id, lease, nonce, result, beat, job_user, check_lease, retired)
     except (OSError, subprocess.SubprocessError, ValueError) as e:
         if not sent:
@@ -560,8 +567,14 @@ def xcresults(repo_dir: Path, began: float, extra_env: dict | None = None) -> li
     return out
 
 
-def pack_artifacts(repo_dir: Path, patterns: list, log_tail: bytes) -> tuple[bytes, dict]:
-    return security.pack_named_artifacts(repo_dir, security.artifact_names(repo_dir, patterns, MAX_BUILD_FILES), log_tail, MAX_BUILD_CONTENT, MAX_PAYLOAD)
+def pack_artifacts(repo_dir: Path, patterns: list, log_tail: bytes, *, max_payload: int | None = None) -> tuple[bytes, dict]:
+    names = security.artifact_names(repo_dir, patterns, MAX_BUILD_FILES)
+    limit = MAX_PAYLOAD if max_payload is None else max_payload
+    packed, header = security.pack_named_artifacts(repo_dir, names, log_tail, MAX_BUILD_CONTENT, limit)
+    # ISIZE in the locally produced gzip includes tar headers and padding.
+    if max_payload is not None and int.from_bytes(packed[-4:], "little") > MAX_BUILD_CONTENT:
+        raise ArtifactLimit("建置產物解壓後超過上限")
+    return packed, header
 
 
 def with_suppress(fn) -> None:
@@ -579,6 +592,10 @@ def host_id() -> str:
 def seal(header: dict, log_bytes: bytes) -> bytes:
     plain = RESULT_MAGIC + json.dumps(header).encode() + b"\n" + log_bytes
     payload, timeout = (plain, 600) if header.get("kind") == "media" else (gzip.compress(plain, mtime=0), 120)
+    return age_seal(payload, timeout)
+
+
+def age_seal(payload: bytes, timeout: int = 120) -> bytes:
     done = subprocess.run(["age", "-r", AGE_RECIPIENT], input=payload, capture_output=True, timeout=timeout)
     if done.returncode:
         raise OSError("age 加密失敗：" + done.stderr.decode(errors="replace")[:200])
@@ -616,23 +633,11 @@ def renew_if_due(before: float = RENEW_BEFORE) -> None:
 
 
 def snapshot_recipient() -> str:
-    """這台的快照公鑰（X25519）；第一次用時加鎖產生私鑰（600），避免 run 與背景 loop 同時覆寫。"""
-    if not SNAPSHOT_KEY.exists():
-        HOME.mkdir(parents=True, exist_ok=True)
-        with (HOME / "snapshot.lock").open("w") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            if not SNAPSHOT_KEY.exists():
-                done = subprocess.run(["age-keygen", "-pq=false"], capture_output=True, text=True, timeout=30)
-                if done.returncode:  # 舊版 age（如 Linux apt 1.1）沒有 -pq 參數，本來就只產 X25519
-                    done = subprocess.run(["age-keygen"], capture_output=True, text=True, timeout=30)
-                if done.returncode:
-                    raise OSError(f"age-keygen 失敗：{done.stderr!s:.200}")
-                write_private(SNAPSHOT_KEY, done.stdout)
-    done = subprocess.run(["age-keygen", "-y", str(SNAPSHOT_KEY)], capture_output=True, text=True, timeout=30)
-    recipient = done.stdout.strip()
-    if done.returncode or not RECIPIENT.match(recipient):
-        raise OSError(f"讀不出快照公鑰：{done.stderr!s:.200}")
-    return recipient
+    return unpack.snapshot_recipient(HOME, SNAPSHOT_KEY, RECIPIENT)
+
+
+def native_batch_ready(desktop_user) -> bool:
+    return PLATFORM == "macos" and desktop_user is not None
 
 
 def claim(kinds: tuple) -> tuple[dict, dict | None]:
@@ -644,7 +649,9 @@ def claim(kinds: tuple) -> tuple[dict, dict | None]:
         payload["recipient"] = snapshot_recipient()
     except (OSError, subprocess.SubprocessError) as e:  # 沒有公鑰只領得到沒封存的任務，其他照常
         log(f"快照公鑰：{e}")
-    payload["client"] = {"code": code_hash(), "update": UPDATE_LEVEL if installed else 0, "desktop": bool(security.desktop_user(ME)),
+    desktop_user = security.desktop_user(ME)
+    payload["client"] = {"code": code_hash(), "update": UPDATE_LEVEL if installed else 0, "desktop": bool(desktop_user),
+                         **({"native_batch": True} if not hq and kinds == LOOP_KINDS and native_batch_ready(desktop_user) else {}),
                          **({"busy": True} if security.simulator_busy(PLATFORM, log) else {}), **(r.claim_offer() if kinds == AGENT_KINDS and (r := runs()) else {})}
     if security.desktop_unsettled() or (kinds == AGENT_KINDS and read_json(STATUS).get("state") == "halted"):
         return ({"wait": 15} if kinds == AGENT_KINDS else {"wait": 0, "reason": "desktop_unsettled"}), None
@@ -680,8 +687,11 @@ def once(single: bool = False) -> dict:
     try:
         head, body = verify(task_id, str(task.get("envelope")), account, LOOP_KINDS)
         nonce = head["nonce"]
+        keep_native = head.get("native_batch") is True
+        native_batch = keep_native or "native_after" in head
         result = run_ci_test(task_id, lease, body, int(task.get("attempt") or 1), float(task.get("lease_seconds") or 300), task.get("until", float("inf")),
-                             **({"retired": True, "nonce": nonce} if reply.get("retired") is True else {}))
+                             **({"native_batch": True} if native_batch else {}),
+                             **({"retired": True, "nonce": nonce} if reply.get("retired") is True and not keep_native else {}))
         if not result.get("sent"):
             submit(task_id, lease, seal(result["header"], result["log"]))
             remember(nonce)
@@ -839,16 +849,7 @@ def ask(*, event: str | None = None, text: str = "") -> int:
 
 
 def write_private(path: Path, text: str) -> None:
-    HOME.mkdir(parents=True, exist_ok=True)
-    os.chmod(HOME, 0o700)
-    with tempfile.NamedTemporaryFile(mode="w", dir=HOME, delete=False) as fh:
-        tmp = Path(fh.name)
-        try:
-            fh.write(text)
-            fh.flush()
-            os.replace(tmp, path)
-        finally:
-            tmp.unlink(missing_ok=True)
+    unpack.write_private(HOME, path, text)
 
 
 def enroll(args: list[str]) -> int:

@@ -2,7 +2,8 @@
 要和它們放同一個目錄，tower.py 啟動時載入。上限都是我們加的，不是 Asoul 說的：避免一包就把 VM 的磁碟塞滿，連狀態和收尾都寫不進去。"""
 from __future__ import annotations
 
-import errno, os, re, shutil, stat, subprocess, tarfile, zipfile
+import errno, fcntl, hashlib, json, os, re, shutil, stat, subprocess, tarfile, tempfile, time, zipfile
+from contextlib import suppress
 from pathlib import Path, PurePosixPath
 
 UNPACK_BYTES, UNPACK_FILES, PATH_BYTES = 4 << 30, 200_000, 1024  # 一張票的快照合計一份額度，工具清單另一份
@@ -90,6 +91,52 @@ def _answer_problem(value, schema: dict, where: str) -> str | None:
             if wrong := _answer_problem(item, items, f"{where}[{index}]"):
                 return wrong
     return None
+
+
+def write_private(home: Path, path: Path, text: str) -> None:
+    home.mkdir(parents=True, exist_ok=True)
+    os.chmod(home, 0o700)
+    with tempfile.NamedTemporaryFile(mode="w", dir=home, delete=False) as fh:
+        tmp = Path(fh.name)
+        try:
+            fh.write(text)
+            fh.flush()
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+def signed_by_mini(home: Path, openssl: str, public_key: str, message: bytes, sig: bytes) -> bool:
+    """MINI_SIGNING_KEY 對 message 的 Ed25519 簽章對不對；本機 openssl 壞了丟 OSError（不能當成簽章不對）。"""
+    with tempfile.TemporaryDirectory(dir=home) as tmp:
+        Path(tmp, "key.pem").write_text(public_key)
+        Path(tmp, "msg").write_bytes(message)
+        Path(tmp, "sig").write_bytes(sig)
+        done = subprocess.run([openssl, "pkeyutl", "-verify", "-pubin", "-inkey", "key.pem", "-rawin", "-in", "msg", "-sigfile", "sig"],
+                              cwd=tmp, capture_output=True, timeout=30)
+    if done.returncode and b"Signature Verification Failure" not in done.stdout:
+        raise OSError("openssl 無法驗簽（需 OpenSSL 3+）：" + done.stderr.decode(errors="replace")[:200])
+    return not done.returncode
+
+
+def snapshot_recipient(home: Path, path: Path, recipient_pattern: re.Pattern[str]) -> str:
+    """這台的快照公鑰（X25519）；第一次用時加鎖產生私鑰（600），避免 run 與背景 loop 同時覆寫。"""
+    if not path.exists():
+        home.mkdir(parents=True, exist_ok=True)
+        with (home / "snapshot.lock").open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if not path.exists():
+                done = subprocess.run(["age-keygen", "-pq=false"], capture_output=True, text=True, timeout=30)
+                if done.returncode:  # 舊版 age（如 Linux apt 1.1）沒有 -pq 參數，本來就只產 X25519
+                    done = subprocess.run(["age-keygen"], capture_output=True, text=True, timeout=30)
+                if done.returncode:
+                    raise OSError(f"age-keygen 失敗：{done.stderr!s:.200}")
+                write_private(home, path, done.stdout)
+    done = subprocess.run(["age-keygen", "-y", str(path)], capture_output=True, text=True, timeout=30)
+    recipient = done.stdout.strip()
+    if done.returncode or not recipient_pattern.match(recipient):
+        raise OSError(f"讀不出快照公鑰：{done.stderr!s:.200}")
+    return recipient
 
 
 def snapshot(archive: Path, dest: Path, budget: Budget, refused: type[Exception]) -> None:
@@ -227,3 +274,29 @@ def chromium(path: Path, tree: Path, revision: str) -> None:
                 _unzip(pack, info, home.joinpath(*parts), mode & 0o111)
     (home / "INSTALLATION_COMPLETE").touch()  # Playwright 認這個檔才當裝好了
     (root / "fonts.conf").write_text(FONTS_CONF)
+
+
+def upload_result_parts(payload: bytes, size: int, *, seal, put, check_lease, refused: type[Exception]) -> dict:
+    """Seal once per part and retry with the same ciphertext while the lease is held."""
+    pieces = []
+    for index, offset in enumerate(range(0, len(payload), size)):
+        check_lease()
+        chunk = payload[offset:offset + size]
+        encrypted = seal(chunk)
+        digest = hashlib.sha256(encrypted).hexdigest()
+        for wait in (0, 2, 5):
+            time.sleep(wait)
+            check_lease()
+            status, receipt = 0, {}
+            with suppress(OSError, subprocess.SubprocessError, ValueError):
+                status, response = put(index, encrypted)
+                if status in (200, 201):
+                    receipt = json.loads(response)
+            if status in (200, 201) and isinstance(receipt, dict) and receipt.get("sha256") == digest:
+                break
+            if 400 <= status < 500:
+                raise refused(f"成果第 {index + 1} 段上傳失敗：HTTP {status}")
+        else:
+            raise OSError(f"成果第 {index + 1} 段無法確認收件")
+        pieces.append({"bytes": len(chunk), "cipher_sha256": digest})
+    return {"bytes": len(payload), "sha256": hashlib.sha256(payload).hexdigest(), "parts": pieces}

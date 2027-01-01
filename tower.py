@@ -8,6 +8,7 @@
   tower.py run      啟動時確認背景 loop（test、build），領一張 code、review 或 research，備好目錄並印說明。沒單最多看進度 tower_agent.WATCH_SECONDS 秒，末行印下一步。與 run --loop 共用領單鎖
   tower.py run --loop [--minutes 9]  同上，等待期間背景 loop 意外退出就重開，等滿 --minutes 分鐘印摘要和下一步。兩種 run 遇到復原停單都先印原因、以結束碼 2 結束，不請舊版 loop 換版、不重開也不印手上任務；還沒交給 agent 的票（準備中，或備妥還沒印說明）放掉、不續租。復原記號還在時（含查不到 VM 身分）不領新單
   tower.py task-exec <指令> [參數]  在手上 code、review 任務的隔離環境執行快照程式
+  tower.py runs [--self <家別> [--model M] [--effort E]]  印這台宣告能照單跑的模型與推理強度；--self 寫下開機時的設定（tower_runs.py）
   tower.py done     agent 做完手上那張：照類型收改動、回答或報告，加密交回（--gave-up "原因"：做不了，交回給 Mini 另派）
   tower.py loop     前景一直做（給腳本、常駐程序用）。啟動和送出領單前都查復原記號，桌面確認收妥才領單；復原停單後，維運排除原因再用它恢復領單
   tower.py once     同 loop 的桌面復原與領單檢查，只領一張（沒任務也結束）。做完先收仍在的復原記號，收不掉照 loop 停單、通報並回 2；這張沒交件或出錯回 1，key 失效回 3
@@ -73,7 +74,6 @@ LEASE_RE = re.compile(r"\A[A-Za-z0-9._-]{1,200}\Z")
 SHA = re.compile(r"\A[0-9a-f]{64}\Z")
 UPDATE_LEVEL = 2  # claim 帶的 client.update：2 = 更新清單裡沒見過的檔名，Mini 簽章與雜湊都對就裝（Worker 的 GET /v1/clients 給部署前檢查）
 UPDATE_NOW = threading.Event()  # Tower 回 update_required（沒帶快照公鑰）時設，Chores 立刻看一次更新清單
-BUSY_LOAD_PER_CORE, BUSY = 12, threading.Event()  # 每核負載上限（取值理由見 busy()）；上一次領單時是否忙，變了才寫 log
 TASK = threading.local()  # check：這條執行緒手上 test／build 或 agent 準備時的 check_lease。別的執行緒（模擬器預備）沒有
 
 
@@ -634,18 +634,6 @@ def snapshot_recipient() -> str:
     return recipient
 
 
-def busy() -> bool:
-    """Mac 的 1 分鐘負載超過核數 × BUSY_LOAD_PER_CORE：領單帶 client.busy，Tower 就不派要模擬器的 test／build，留給別台或等負載降下來。每核 12 是我們加的，不是 Asoul 說的，用來減少高負載時的模擬器失敗，符合條件的其他 runner 仍可接手。"""
-    try:
-        load, limit = os.getloadavg()[0], BUSY_LOAD_PER_CORE * (os.cpu_count() or 1)
-    except OSError:
-        return False
-    if (now := PLATFORM == "macos" and load > limit) != BUSY.is_set():
-        (BUSY.set if now else BUSY.clear)()
-        log(f"1 分鐘負載 {load:.1f}{' 超過' if now else ' 降到'} {limit}{'，先不領模擬器票' if now else ' 以下，恢復領模擬器票'}")
-    return now
-
-
 def claim(kinds: tuple) -> tuple[dict, dict | None]:
     """領一張 kinds 裡的：回傳 (Tower 的回覆, 任務)，喊停或沒任務時任務是 None。任務的 id、lease 已是驗過格式的字串。"""
     renew_if_due()
@@ -654,25 +642,26 @@ def claim(kinds: tuple) -> tuple[dict, dict | None]:
         payload["recipient"] = snapshot_recipient()
     except (OSError, subprocess.SubprocessError) as e:  # 沒有公鑰只領得到沒封存的任務，其他照常
         log(f"快照公鑰：{e}")
-    installed = ME.resolve().parent == HOME.resolve() and not os.environ.get("TOWER_NO_UPDATE")
-    payload["client"] = {"code": code_hash(), "update": UPDATE_LEVEL if installed else 0, "desktop": bool(security.desktop_user(ME)), **({"busy": True} if busy() else {})}
+    installed, hq = ME.resolve().parent == HOME.resolve() and not os.environ.get("TOWER_NO_UPDATE"), os.environ.get("ROA_TOWER_HQ_CHAT") == "1"
+    payload["client"] = {"code": code_hash(), "update": UPDATE_LEVEL if installed else 0, "desktop": bool(security.desktop_user(ME)),
+                         **({"busy": True} if security.simulator_busy(PLATFORM, log) else {}), **(r.claim_offer() if (hq or kinds == AGENT_KINDS) and (r := runs()) else {})}
     if security.desktop_unsettled() or (kinds == AGENT_KINDS and read_json(STATUS).get("state") == "halted"):
         return ({"wait": 15} if kinds == AGENT_KINDS else {"wait": 0, "reason": "desktop_unsettled"}), None
+    if hq and ((missing := getattr(r, "chat_missing", None)) is None or "hq_chat" not in payload["client"]):
+        raise Unready(f"HQ 專用模式條件不齊（{missing() if missing else '少了同版的 tower_runs.py'}），不領一般票")
     asked, (code, reply) = time.monotonic(), call_json("POST", "/v1/claim", payload)
     if code != 200:
         raise OSError(f"領任務失敗：HTTP {code} {reply}")
     if reply.get("update_required"):  # 封存的任務要新版（快照公鑰）才領得到：叫背景執行緒馬上更新，不等 10 分鐘
         UPDATE_NOW.set()
-    task = reply.get("task")
-    if reply.get("stop") or not task:
+    if reply.get("stop") or not (task := reply.get("task")):
         return reply, None
     if not isinstance(task, dict):
         raise ValueError("任務格式不對")
-    task.update(id=str(task.get("id") or ""), lease=str(task.get("lease") or ""), until=asked + float(task.get("lease_seconds") or 300))
+    task.update(id=str(task.get("id") or ""), lease=str(task.get("lease") or ""), until=asked + float(task.get("lease_seconds") or 300), account=str(reply.get("account") or ""))
     if not TASK_ID.match(task["id"]) or not LEASE_RE.match(task["lease"]):  # id 會進路徑和 curl 設定，先擋
         raise ValueError("任務 id 或 lease 格式不對")
-    sealed = task.get("sealed") or {}
-    SEALED[task["id"]] = {k: v for k, v in sealed.items() if SHA.match(str(k)) and SHA.match(str(v))} if isinstance(sealed, dict) else {}
+    SEALED[task["id"]] = {k: v for k, v in sealed.items() if SHA.match(str(k)) and SHA.match(str(v))} if isinstance(sealed := task.get("sealed") or {}, dict) else {}
     return reply, task
 
 
@@ -812,6 +801,16 @@ def agent():
     return tower_agent
 
 
+def runs():
+    """即使已有 import 快取，仍要確認安裝目錄有檔案、模組 API 相容，才能宣告指定模型。"""
+    with suppress(ImportError):
+        import tower_runs
+        if ME.with_name("tower_runs.py").is_file() and getattr(tower_runs, "API", 0) == 2:
+            tower_runs.T = sys.modules[__name__]
+            return tower_runs
+    return None
+
+
 def hold(minutes: float | None) -> int:
     return prereqs() or agent().start(minutes)
 
@@ -906,7 +905,8 @@ def show_status() -> int:
 
 if __name__ == "__main__":
     with_args = {"enroll": enroll, "child-token": lambda rest: agent().child_token(rest), "report-token": lambda rest: agent().child_token(rest, report=True),
-                 "task-exec": lambda rest: agent().task_exec(rest), "done": lambda rest: agent().agent_done(rest)}  # 後面的參數自己解析
+                 "task-exec": lambda rest: agent().task_exec(rest), "done": lambda rest: agent().agent_done(rest),
+                 "runs": lambda rest: (r := runs()) and r.main(rest) or (0 if r else sys.exit("tower: 少了同版的 tower_runs.py"))}  # 後面的參數自己解析
     if sys.argv[1:2] and sys.argv[1] in with_args:
         sys.exit(with_args[sys.argv[1]](sys.argv[2:]))
     if sys.argv[1:3] == ["run", "--loop"]:

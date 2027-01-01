@@ -19,7 +19,7 @@ python3 -c 'import hashlib,sys; h=hashlib.sha256(open(sys.argv[1],"rb").read()).
 sh ~/roa-install.sh {{TOWER_URL}}
 ```
 
-安裝程式會補裝 `age`、OpenSSL 和 Linux 上的 bubblewrap，把 `tower.py`、`tower_agent.py`、`tower_desktop.py`、`tower_security.py`、`tower_unpack.py`、`release.py` 放到 `~/.roa-tower/`。一次性雲端 Mac 沒設 `TOWER_JOB_USER` 時，即使只回報，也會執行 `tower.py job-user`，嘗試建立任務帳號並設定該帳號的 Git 信任目錄。有 Claude Code 時，會把 `report.py`、`tower_security.py` 放到 `~/.claude/cloud-inbox/`，並在 `~/.claude/settings.json` 加 `Stop`、`SessionEnd` hook，每輪結束在背景送一次新增的部分。最後一行是「裝好了」才繼續。連不到網址時，跟人說一聲就停，可能是網路白名單沒有 Tower 的網域。
+安裝程式會補裝 `age`、OpenSSL 和 Linux 上的 bubblewrap，把 `tower.py`、`tower_agent.py`、`tower_desktop.py`、`tower_security.py`、`tower_unpack.py`、`tower_chat.py`、`tower_runs.py`、`release.py` 放到 `~/.roa-tower/`。一次性雲端 Mac 沒設 `TOWER_JOB_USER` 時，即使只回報，也會執行 `tower.py job-user`，嘗試建立任務帳號並設定該帳號的 Git 信任目錄。有 Claude Code 時，會把 `report.py`、`tower_security.py` 放到 `~/.claude/cloud-inbox/`，並在 `~/.claude/settings.json` 加 `Stop`、`SessionEnd` hook，每輪結束在背景送一次新增的部分。最後一行是「裝好了」才繼續。連不到網址時，跟人說一聲就停，可能是網路白名單沒有 Tower 的網域。
 
 ## 2. 報到（一次）
 
@@ -48,4 +48,4 @@ python3 ~/.claude/cloud-inbox/report.py send; python3 ~/.claude/cloud-inbox/repo
 ## 這樣安全嗎（照實說）
 
 - 你讀得到這台儲存的回報 key。Mini 發的回報 token 預設換到 30 天的 key，主串申請的最長 7 天，且不能超過申請當時主串 key 的效期。以報到印出的到期時間為準。Mini 可以單獨撤銷，撤主串也會連帶撤銷。回報 hook 不會續期，過期後要再申請、報到。Tower 記錄報到的機器、來源和申請者，Mini 定期讀取。過期或用滿後再報到會被拒絕並告警。
-- 要停止回報，刪掉 `~/.claude/settings.json` 裡指令含 `cloud-inbox/report.py` 的那兩個 hook，再刪掉 `~/.claude/cloud-inbox/report.py`。已在等候的補送程序醒來就會退出。
+- 要停止回報，照 [START 第 1 節](START.md#installsh-會裝的-hook可以不裝)操作。從 Tower 讀這頁時，開 `{{TOWER_URL}}/start` 找「install.sh 會裝的 hook（可以不裝）」。已在等候的補送程序醒來就會退出。

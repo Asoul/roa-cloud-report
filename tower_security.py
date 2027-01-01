@@ -499,6 +499,13 @@ def native_workspace(user) -> Path:
     return work
 
 
+def own_checkout(user, repo: Path, check_lease) -> None:  # 給任務帳號 search 前呼叫：交出 checkout 頂層的前後各查一次租約，最後一次不分帳號都查
+    if not os.environ.get("TOWER_JOB_USER"):  # 未指定帳號時，native_user 只在一次性 Mac 回傳自建帳號
+        check_lease()
+        _root("/usr/sbin/chown", "-h", str(user.pw_uid), str(repo), timeout=30)  # 換 HOME 且濾掉 GIT_CONFIG_* 時，Git 會查 checkout 擁有者
+    check_lease()
+
+
 def is_native_workspace(work: Path) -> bool:
     return work.parent == _native_root() and work.name.startswith("roa-tower-native-")
 

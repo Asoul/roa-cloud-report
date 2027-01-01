@@ -312,7 +312,7 @@ def fetch_tree(task_id: str, lease: str, body: dict, work: Path, check_lease=lam
         archive.unlink()
     repo_dir.mkdir(parents=True, exist_ok=True)
     if security.is_native_workspace(work) and (user := security.native_user()) is not None:
-        check_lease()
+        security.own_checkout(user, repo_dir, check_lease)  # 結束前查過租約：交出頂層期間失效就不給 search
         subprocess.run(["/bin/chmod", "+a", f"user:{user.pw_name} allow search", str(work)], check=True)  # Grant search only after all broker-side archive writes and extraction have finished.
     as_job(repo_dir, ["/usr/bin/true"], {}, check=True, timeout=30)
     if body.get("git"):  # 只有這一版、沒有歷史的 git repo，給要 git ls-files、origin/main 的測試

@@ -8,7 +8,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 ORIGIN = re.compile(r"https://(?:[a-z0-9.-]+|\[[0-9a-f:]+\])(?::[0-9]{1,5})?/?", re.I | re.ASCII)
-UPDATE_FILES = ("tower_unpack.py", "tower_security.py", "tower_desktop.py", "tower_agent.py", "tower.py", "release.py", "report.py")  # 簽章與更新共用，先換相依檔
+UPDATE_FILES = ("tower_unpack.py", "tower_security.py", "tower_desktop.py", "tower_chat.py", "tower_runs.py", "tower_agent.py", "tower.py", "release.py", "report.py")  # 簽章與更新共用，先換相依檔
 
 
 @contextmanager
@@ -183,6 +183,21 @@ def checked_job_user(name: str):
     if user.pw_uid in (0, os.geteuid()) or privileged.intersection(os.getgrouplist(name, user.pw_gid)):
         raise ValueError("TOWER_JOB_USER 須為與 runner 分開的非管理員帳號")
     return user
+
+
+BUSY_LOAD_PER_CORE, BUSY = 12, threading.Event()  # 每核負載上限（取值理由見 simulator_busy()）；上一次領單時是否忙，變了才寫 log
+
+
+def simulator_busy(platform: str, log) -> bool:
+    """Mac 的 1 分鐘負載超過核數 × BUSY_LOAD_PER_CORE：領單帶 client.busy，Tower 就不派要模擬器的 test／build，留給別台或等負載降下來。每核 12 是我們加的，不是 Asoul 說的，用來減少高負載時的模擬器失敗，符合條件的其他 runner 仍可接手。"""
+    try:
+        load, limit = os.getloadavg()[0], BUSY_LOAD_PER_CORE * (os.cpu_count() or 1)
+    except OSError:
+        return False
+    if (now := platform == "macos" and load > limit) != BUSY.is_set():
+        (BUSY.set if now else BUSY.clear)()
+        log(f"1 分鐘負載 {load:.1f}{' 超過' if now else ' 降到'} {limit}{'，先不領模擬器票' if now else ' 以下，恢復領模擬器票'}")
+    return now
 
 
 def desktop_modules(runner: Path) -> bool:

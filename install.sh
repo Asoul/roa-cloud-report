@@ -1,7 +1,7 @@
 #!/bin/sh
 # 在雲端環境裝 Roa Tower 的程式：Setup script 貼一行（installer、report.py、tower.py、tower_agent.py 都由 Tower Worker 發，不從 GitHub 拿）
 #   curl -fsSL <Tower 網址>/install.sh -o ~/roa-install.sh（核對 SHA-256 和貼的那句話一樣）; sh ~/roa-install.sh <Tower 網址> [--no-report]
-# 裝 age、openssl（Linux 用 apt、Mac 用 Homebrew 的 openssl@3，缺才裝）；下載 tower.py、tower_agent.py、tower_desktop.py、tower_security.py、tower_unpack.py、release.py 到 ~/.roa-tower/（領任務的循環、agent 任務、發版）；有 Claude Code 時再下載 report.py 到
+# 裝 age、openssl（Linux 用 apt、Mac 用 Homebrew 的 openssl@3，缺才裝）；下載 tower.py、tower_agent.py、tower_desktop.py、tower_security.py、tower_unpack.py、tower_chat.py、tower_runs.py、release.py 到 ~/.roa-tower/（領任務的循環、agent 任務、發版）；有 Claude Code 時再下載 report.py 到
 # ~/.claude/cloud-inbox/、把 Stop／SessionEnd hook 寫進 ~/.claude/settings.json（回報用量；--no-report 不裝）。兩處都記下網址。
 # 任何一步失敗都只印出來、照樣結束碼 0：setup script 失敗會讓 session 開不起來，回報和派工不能拖垮工作。
 set -u
@@ -15,11 +15,13 @@ TOWER="$HOME/.roa-tower"
 # 下載的檔要和這裡的 SHA-256 一樣才裝（scripts/pin.py 寫）。這個檔自己的 SHA-256 在 Mini 給的那句話裡，先核對再執行
 PINS='
 release.py 71c7589decd48cb783887504d7d34c6af889f5274014081e3cd2b797d47c021d
-report.py 02dc55483344572183bab1828a276916b78528594fd9ba245de8a8a3b491073c
-tower.py b0b7fe9d8fef4d4b397bc41afe1d3cba049f160cc93ac7b1f4d1676166da494d
-tower_agent.py e3deb201e3d268d807a3902cc227a393bd4591465ca5fe324bfdc367808bd38f
+report.py f03195cd70369dc0fa1442bc99a1bdc2536d18a4233bd4b5787539efafbb110a
+tower.py 93dc6564b18891a402e0d3ed3f7bd2bb2e19e58b3566d6097a4c1a64e595aa82
+tower_agent.py 5b2f3dcf543369a65dc0d0e808c30d864bf10c027d66937060e2e407e2287c5e
+tower_chat.py 2253b20951a0dc6449fcb353323b1fec8840f73b1e313e6e742dec9663d892d8
 tower_desktop.py 77f36c9201ab0dda4767eed6c5a491a571f69de8d65891e0b70a43f0a45b79b9
-tower_security.py bef6c779fce0579bfc0361919901cbdb2d77034738816649ee06e33410a22495
+tower_runs.py dbcbeb2cd9085c9afaf18e63eb5a35ff19b60a2ce1aeda36dd19a6e67c31ac56
+tower_security.py 78908919f004c0325868a3a66df2b456dc1e34c43f31b39a6950d512f77b1f18
 tower_unpack.py 2ad3845a4e88086a8fccaa17f17980403ac423d454402a2ab3ec9690b7cf40dc
 '
 
@@ -39,6 +41,14 @@ fetch() {  # fetch <檔名> <目的地>
   [ "$got" = "$want" ] || { rm -f "$2.tmp"; echo "roa-tower: $1 的 SHA-256 和 install.sh 釘的不同，不裝（Tower 發的程式被換過）"; return 1; }
   mv "$2.tmp" "$2"
 }
+
+runner() (  # 全部下載並核對雜湊後才逐檔替換，tower.py 最後換
+  new=$(mktemp -d "$TOWER/install.XXXXXXXX") || exit 1
+  trap 'rm -rf "$new"' EXIT
+  fetch tower_unpack.py "$new/tower_unpack.py" && fetch tower_security.py "$new/tower_security.py" && fetch tower_desktop.py "$new/tower_desktop.py" && fetch tower_chat.py "$new/tower_chat.py" && fetch tower_runs.py "$new/tower_runs.py" \
+    && fetch tower_agent.py "$new/tower_agent.py" && fetch release.py "$new/release.py" && fetch tower.py "$new/tower.py" || exit 1
+  for f in tower_unpack.py tower_security.py tower_desktop.py tower_chat.py tower_runs.py tower_agent.py release.py tower.py; do mv "$new/$f" "$TOWER/$f" || exit 1; done
+)
 
 main() {
   case "$URL" in https://*) ;; *) echo "roa-tower: 需要 HTTPS Tower 網址"; return 1 ;; esac
@@ -69,8 +79,7 @@ main() {
     echo "roa-tower: 這個目錄已有其他站的 key，請使用獨立 HOME 安裝其他 Tower"
     return 1
   fi
-  fetch tower_unpack.py "$TOWER/tower_unpack.py" && fetch tower_security.py "$TOWER/tower_security.py" && fetch tower_desktop.py "$TOWER/tower_desktop.py" || return 1
-  fetch tower_agent.py "$TOWER/tower_agent.py" && fetch release.py "$TOWER/release.py" && fetch tower.py "$TOWER/tower.py" || return 1  # tower.py 後換：新的要用 tower_agent.py、release.py
+  runner || return 1
   printf '%s\n' "$URL" > "$TOWER/url"
   echo "roa-tower: tower.py 裝好了（$TOWER/tower.py）"
   # 一次性雲端 Mac（VM 裡，ROA_DISPOSABLE_VM=1 或 Grok 的映像）建模擬器、Xcode 用的任務帳號；實體 Mac 只印一句、不動

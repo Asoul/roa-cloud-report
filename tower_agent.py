@@ -1,7 +1,4 @@
-"""Roa Tower 要 agent 動腦的任務（code、review、research）：tower.py run 領一張、準備工作目錄、印說明；agent 做完 tower.py done
-交回；背景 tower.py beat 續租。也放 run 開背景 loop、請舊版 loop 換版（ensure_loop、stale_loop、hand_over），和 loop 的背景執行緒（Chores：自我更新的
-驗簽換檔 self_update、定期送對話紀錄）、子 session 的報到 token（child_token）、一次性雲端 Mac 沒單時先備好的 iOS 模擬器（SimPool）。從 tower.py 拆出來（檔案行數上限），不單獨執行：和 tower.py 放同一個目錄（install.sh 一起裝），
-由 tower.py 的 agent() 載入。T 是載入這支的 tower.py，HTTP、驗簽、下載快照、加密交件都用它的。"""
+"""Tower 的 agent 任務、背景 loop 與自我更新、子 session 報到、iOS 模擬器預備。由 tower.py 的 agent() 載入。"""
 from __future__ import annotations
 
 import base64
@@ -65,7 +62,7 @@ def agent_current() -> dict | None:
 
 
 def save_current(cur: dict | None, same: dict | None = None) -> bool:
-    """持 current.lock 更新；給了 same，就核對 id 和租約，刪除時先清工作目錄。"""
+    """持 current.lock 更新；給了 same 就核對 id 和租約，刪除時先清工作目錄。"""
     current = agent_dir() / "current.json"
     current.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     current.parent.chmod(0o700)
@@ -101,7 +98,6 @@ def prepared(cur: dict) -> bool:
 
 
 def given(cur: dict) -> bool:
-    """印過 TASK.md 的路徑才算交給了 agent：task-exec、done 只認交過的，停單時沒交過的收掉。沒有 given 欄的是換版前領的票，那時備妥就交付，照舊算交過。"""
     return prepared(cur) and bool(cur.get("given", True))
 
 
@@ -158,7 +154,7 @@ def prepare_agent(task: dict, head: dict, body: dict, pending: ExitStack) -> dic
     handoff_at = handoff_deadline(expires_ts, claimed_at) if kind == "code" else None
     cur = {"id": task_id, "kind": kind, "lease": lease, "nonce": head["nonce"], "attempt": attempt, "dir": str(base), "repo": None,
            "sha": body.get("sha"), "schema": schema is not None, "artifacts": artifacts, "claimed_at": claimed_at, "lease_seconds": term, "tools": tools,
-           **({"handoff_at": handoff_at} if handoff_at else {}),
+           **({"handoff_at": handoff_at} if handoff_at else {}), **((r := T.runs()) and r.pick(body, task) or {}),  # 照單指定的模型（tower_runs.py）
            "until": claimed_at + task.get("until", time.monotonic() + term) - time.monotonic(), "ready": False, "given": False}
     pending.push(lambda _, error, __: check_lease(cur, cur) if isinstance(error, T.REPORTABLE) else None)  # 登記前用這份租約時限，失效就停手
     if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 200_000 or not (schema is None or isinstance(schema, dict)):
@@ -305,9 +301,10 @@ def handoff_before_expiry(cur: dict) -> bool:
     """到期前自動把工作目錄目前的改動與進度說明交回 Tower。回 True 表示已收尾或不再重試。"""
     with _submit_lock(cur) as slock:
         fcntl.flock(slock, fcntl.LOCK_EX)
-        held = agent_current()
-        if not held or not given(held) or lease_lost(cur, held) or held.get("kind") != "code" or not held.get("repo"):
+        if not (held := agent_current()) or not given(held) or lease_lost(cur, held) or held.get("kind") != "code" or not held.get("repo"):
             return True
+        if (r := T.runs()) and r.awaiting_model(held):
+            return False
         try:
             payload, extra, changed = _pack_code(held, readonly_index=True)
             answer = _handoff_answer(held, Path(held["dir"]), changed)
@@ -318,7 +315,7 @@ def handoff_before_expiry(cur: dict) -> bool:
             return bool(T.log(f"到期前交回 {held['id']} 改動過大（{len(payload)} bytes），略過"))
         header = {"task": held["id"], "kind": held["kind"], "status": "done", "sha": held.get("sha"), "attempt": held["attempt"],
                   "host": T.host_id(), "seconds": round(time.time() - float(held["claimed_at"]), 1), "finished_at": T.now().isoformat(timespec="seconds"),
-                  "partial_handover": True, "answer": answer, **extra, "log_bytes": len(payload), "log_sha256": hashlib.sha256(payload).hexdigest()}
+                  "partial_handover": True, "answer": answer, **({"ran": held["ran"]} if held.get("ran") else {}), **extra, "log_bytes": len(payload), "log_sha256": hashlib.sha256(payload).hexdigest()}
         try:
             T.submit(held["id"], held["lease"], T.seal(header, payload))
         except (T.Unauthorized, T.LeaseLost) as e:
@@ -342,8 +339,7 @@ def agent_beat() -> int:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         return 0
-    term = float(cur.get("lease_seconds") or 300)
-    interval = min(T.HEARTBEAT_SECONDS, term / 3)
+    interval = min(T.HEARTBEAT_SECONDS, (term := float(cur.get("lease_seconds") or 300)) / 3)
     while True:
         held = agent_current()
         ho = float(held["handoff_at"]) if held and given(held) and held.get("handoff_at") else None
@@ -424,16 +420,17 @@ def agent_done(argv: list[str]) -> int:
         return report_done("手上沒有 agent 任務", 1)
     with _submit_lock(cur) as slock:
         fcntl.flock(slock, fcntl.LOCK_EX)
-        cur = agent_current()
-        if not cur or not given(cur):
+        if not (cur := agent_current()) or not given(cur):
             return report_done("手上沒有 agent 任務", 1)
         base = Path(cur["dir"])
         if lost := lease_lost(cur):
             finish_agent(cur, remember_it=False)
             return unauthorized("key 被撤或過期") if lost == "unauthorized" else report_done(f"{cur['id']} 的租約沒了（{lost}），這張不用交了", 0)
+        if (r := T.runs()) and r.awaiting_model(cur):
+            return report_done("巢狀 Claude 還沒核對實際模型", 1)
         header = {"task": cur["id"], "kind": cur["kind"], "status": "gave_up" if gave_up else "done", "sha": cur.get("sha"),
                   "attempt": cur["attempt"], "host": T.host_id(), "seconds": round(time.time() - float(cur["claimed_at"]), 1),
-                  "finished_at": T.now().isoformat(timespec="seconds")}
+                  "finished_at": T.now().isoformat(timespec="seconds"), **({"ran": cur["ran"]} if cur.get("ran") else {})}
         payload = b""
         if gave_up:
             header["reason"] = gave_up[:4000]
@@ -492,27 +489,31 @@ def finish_agent(cur: dict, remember_it: bool, *, count: bool = True) -> int:
 
 
 def deliver(cur: dict) -> tuple[dict | None, Exception | None]:
-    """剛領到和重開 run 時手上那張，交給 agent 都走這裡：沒停單、租約有效、已備妥才印說明並記已交付（given），回 (None, None)；否則回 (讀到的狀態, 租約或備妥的問題)。"""
+    delegated = (cur.get("run") or {}).get("via") == "claude"
     with T.STATUS.with_suffix(".lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_SH)  # 與 write_status 互斥，讀完、印完並記下 given 才放鎖
+        fcntl.flock(lock, fcntl.LOCK_SH)  # status.lock → current.lock，與 write_status 互斥
         status, error = T.read_json(T.STATUS), lease_error(cur) or (None if prepared(cur) else T.LeaseLost("說明還沒備妥"))
         if status.get("state") == "halted" or error:
             return status, error
-        base = Path(cur["dir"])
-        print(f"tower: 手上有一張 {cur['kind']} 任務 {cur['id']}。")
-        print(f"說明：{base / 'TASK.md'}" + (f"；工作目錄：{cur['repo']}" if cur.get("repo") else ""))
-        print(f"下一步：讀 {base / 'TASK.md'} 照做，做完執行 `{sys.executable} {T.ME} done`，再照它最後一行做。", flush=True)
-        save_current({"given": True}, cur)  # 放掉 status.lock 前記已交付（鎖序 status.lock → current.lock，save_current 不碰 status.lock），免得停單寫入後 beat 把剛印出的票當未交付收掉
+        if not delegated:
+            base = Path(cur["dir"]) / "TASK.md"
+            print(f"tower: 手上有一張 {cur['kind']} 任務 {cur['id']}。")
+            print(f"說明：{base}" + (f"；工作目錄：{cur['repo']}" if cur.get("repo") else ""))
+            print(f"下一步：讀 {base} 照做，做完執行 `{sys.executable} {T.ME} done`，再照它最後一行做。", flush=True)
+        fields = {"given": True, "delegated": True} if delegated else {"given": True}
+        if not save_current(fields, cur) and delegated:
+            return status, lease_error(cur) or T.LeaseLost("手上已不是這份租約")
+    if delegated:
+        T.runs()._spawn()
     return None, None
 
 
 def in_hand() -> int | None:
-    """重開的 run 看手上那張：能交付就印說明（0）。沒備妥（準備到一半被切斷）或租約沒了、過了截止時間的收掉，key 失效回 3；停單回 2，交付過、租約有效的票留給 done，沒交付過的由 halted 收掉。其餘回 None。"""
-    if not (cur := agent_current()):
+    if not (cur := agent_current()) or ((r := T.runs()) and r.busy()):
         return halted()
     status, error = deliver(cur)
     if status is None:
-        return 0
+        return None if (cur.get("run") or {}).get("via") == "claude" else 0
     if error:  # 放掉 status.lock 才動 current.lock；只收仍屬這份租約的票，沒交出去過的不算做完
         finish_agent(cur, remember_it=False, count=given(cur))
     return unauthorized(error) if isinstance(error, T.Unauthorized) else halted(status)
@@ -525,7 +526,8 @@ def unauthorized(error: object) -> int:
 
 
 def ask(quiet: bool = False) -> tuple[int | None, float]:
-    """問一次 agent 任務：領到就印說明，key 被撤、停單也回 (結束碼, 0)；沒有或 Tower 喊停回 (None, 幾秒後再問)。quiet：拒收、出錯只記 log。"""
+    if (r := T.runs()) and r.busy():  # 手上那張交給巢狀 claude 在跑：先不領
+        return None, 15
     try:
         got: dict[str, Any] = claim_agent()
     except T.Unauthorized as e:
@@ -535,7 +537,7 @@ def ask(quiet: bool = False) -> tuple[int | None, float]:
     if cur := got.get("task"):
         status, error = deliver(cur)  # 備好之後續租程序才記 lost、或過了截止時間的，也不交付
         if status is None:
-            return 0, 0
+            return (None, 15) if (cur.get("run") or {}).get("via") == "claude" else (0, 0)
         if status.get("state") == "halted":
             got = {"halted": status}  # 還沒交給 agent：下面的 halted 停止續租並收掉
         else:
@@ -553,8 +555,7 @@ def ask(quiet: bool = False) -> tuple[int | None, float]:
 
 
 def halted(known: dict | None = None, *, message: str = "", quiet: bool = False) -> int | None:
-    """停單的共同出口：手上那張還沒交給 agent（準備到一半被切斷，或備妥還沒印說明）就收掉、不再續租，只收仍屬同一份租約的；交付過的留著，租約有效仍可 done。
-    兩種 run 都印原因並回 2。done 先印交件結果，沿用自己的結束碼。quiet 給續租程序和 task-exec，只收票不印。不在 status.lock 裡叫：收票要動 current.lock。"""
+    """停單時只清未交付的票。從 status.lock 外呼叫。"""
     status = T.read_json(T.STATUS) if known is None else known
     if status.get("state") != "halted":
         return None
@@ -699,7 +700,7 @@ def child_token(args: list[str], report: bool = False) -> int:
 
 def self_update() -> list[str]:
     """GET /update.json：Mini 部署時用簽任務的同一把 Ed25519 簽的各檔 SHA-256。驗簽、對象是這個 Tower、簽發時間不倒退，
-    再逐檔下載、比 SHA-256，全部對才換（原子取代）。已知檔缺少時只補裝 tower_unpack.py、tower_security.py 和 tower_desktop.py。
+    再逐檔下載、比 SHA-256，全部對才換（原子取代）。已知檔缺少時只補裝 tower_unpack.py、tower_security.py、tower_desktop.py 和 tower_runs.py。
     清單裡這版不認得的檔名（新版多的模組）：簽章與雜湊一樣要對，裝在 tower.py 旁、最先裝（新版程式要 import）。回傳換了哪些檔。"""
     update = signed_update()
     if update is None:
@@ -716,7 +717,7 @@ def self_update() -> list[str]:
     try:
         for dest in targets:
             name = dest.name
-            if name not in files or (not dest.exists() and name in known and name not in ("tower_unpack.py", "tower_security.py", "tower_desktop.py")):
+            if name not in files or (not dest.exists() and name in known and name not in ("tower_unpack.py", "tower_security.py", "tower_desktop.py", "tower_runs.py")):
                 continue
             if dest.exists() and hashlib.sha256(dest.read_bytes()).hexdigest() == files[name]:
                 continue

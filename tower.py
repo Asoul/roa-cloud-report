@@ -5,11 +5,12 @@
   tower.py enroll [-] [--url 網址]   用報到 token 換這台自己的 key（存在 ~/.roa-tower/key，0600），只回報用量時不用 run
   tower.py child-token [--ttl 秒]        替自己開的子 session 申請一張報到 token（權限不超過自己），印在最後一行
   tower.py report-token [--ttl 秒]       替一個小弟申請一張只回報用量的 token（不能領任務、不能再申請），印在最後一行
-  tower.py run      啟動時確認背景 loop（test、build），領一張 code、review 或 research，備好目錄並印說明。沒單最多看進度 tower_agent.WATCH_SECONDS 秒，末行印下一步。與 run --loop 共用領單鎖
-  tower.py run --loop [--minutes 9]  同上，等待期間背景 loop 意外退出就重開，等滿 --minutes 分鐘印摘要和下一步。兩種 run 遇到復原停單都先印原因、以結束碼 2 結束，不請舊版 loop 換版、不重開也不印手上任務；還沒交給 agent 的票（準備中，或備妥還沒印說明）放掉、不續租。復原記號還在時（含查不到 VM 身分）不領新單
+  tower.py run      啟動和等候時核對背景 loop 的模式，領一張 code、review 或 research，備好目錄並印說明。沒單最多看進度 tower_agent.WATCH_SECONDS 秒，末行印下一步。與 run --loop 共用領單鎖
+  tower.py run --loop [--minutes 9]  同上，等待期間背景 loop 意外退出就重開，等滿 --minutes 分鐘印摘要和下一步。遇到復原停單，兩種 run 都不請舊版 loop 換版、不重開也不印手上任務。若手上委派票的同一份租約已記 401，先收妥群組、只清這份租約再回 3。其餘情況放掉還沒交給 agent 的票（準備中，或備妥還沒印說明）、不續租，印停單原因並回 2。復原記號還在時（含查不到 VM 身分）不領新單
   tower.py task-exec <指令> [參數]  在手上 code、review 任務的隔離環境執行快照程式
+  tower.py runs [--self <家別> [--model M] [--effort E]]  印這台宣告能照單跑的模型與推理強度；--self 寫下開機時的設定（tower_runs.py）
   tower.py done     agent 做完手上那張：照類型收改動、回答或報告，加密交回（--gave-up "原因"：做不了，交回給 Mini 另派）
-  tower.py loop     前景一直做（給腳本、常駐程序用）。啟動和送出領單前都查復原記號，桌面確認收妥才領單；復原停單後，維運排除原因再用它恢復領單
+  tower.py loop     前景一直做（給腳本、常駐程序用）。啟動和送出領單前都查復原記號，桌面確認收妥才領單；復原停單後，維運排除原因再用它恢復領單。ROA_TOWER_HQ_CHAT=1 時 loop、once 不查 HQ 前景的前置條件，只送 hq-chat，不帶 client.hq_chat，收喊停和更新訊號，不預備模擬器、不送回報
   tower.py once     同 loop 的桌面復原與領單檢查，只領一張（沒任務也結束）。做完先收仍在的復原記號，收不掉照 loop 停單、通報並回 2；這張沒交件或出錯回 1，key 失效回 3
   tower.py status   目前狀態與最近的紀錄
   tower.py job-user 一次性雲端 Mac（VM 裡，ROA_DISPOSABLE_VM=1 或 Grok 的映像）建任務帳號給模擬器、Xcode 用；loop 啟動時也會做
@@ -18,7 +19,7 @@
 
 網址取 TOWER_URL 或 ~/.roa-tower/url（install.sh、enroll 寫入）。key 依序取 TOWER_KEY（例如 Grok Runtime Secret，TOWER_KEY_ORIGIN 固定為發 key 的 HTTPS 站）、~/.roa-tower/key（enroll，0600），最後由雲端 proxy 透過 network secret 補 X-Inbox-Key（VM 看不到）。key 只經 curl 的 stdin 設定檔送，不進 argv、log 或任務。報到 key 剩不到兩天會自動 POST /v1/keys/renew。被撤或過期（401）就停下並要求重新報到。狀態與 log 在 TOWER_HOME（預設 ~/.roa-tower）。
 
-安裝版 loop 啟動時及每 TOWER_CHORE_SECONDS 秒（預設 600），tower_agent.Chores 驗 /update.json 的 Mini 簽章、站點、時間和雜湊，全對才依 tower_security.UPDATE_FILES 換檔並在兩張任務間重開。每輪呼叫已裝的 report.py send，不等 Stop hook。TOWER_NO_UPDATE=1 只關更新。
+安裝版 loop 啟動時及每 TOWER_CHORE_SECONDS 秒（預設 600），tower_agent.Chores 驗 /update.json 的 Mini 簽章、站點、時間和雜湊，全對才在安裝鎖內換檔，最後換 tower.py，在兩張任務間重開。一般模式每輪呼叫已裝的 report.py send，不等 Stop hook。TOWER_NO_UPDATE=1 只關更新。
 
 Mac 只領 macos 任務（Worker 也照 key 篩）。sim 為 true 時開一次性 iPhone 模擬器（SIM_UDID，跑完刪除），desktop 為 true 時替雲端 Mac 的自建帳號開桌面。xcodebuild 有 scheme 時組 `xcodebuild test`，成果附 xcresulttool 的 .xcresult 摘要。
 
@@ -73,7 +74,6 @@ LEASE_RE = re.compile(r"\A[A-Za-z0-9._-]{1,200}\Z")
 SHA = re.compile(r"\A[0-9a-f]{64}\Z")
 UPDATE_LEVEL = 2  # claim 帶的 client.update：2 = 更新清單裡沒見過的檔名，Mini 簽章與雜湊都對就裝（Worker 的 GET /v1/clients 給部署前檢查）
 UPDATE_NOW = threading.Event()  # Tower 回 update_required（沒帶快照公鑰）時設，Chores 立刻看一次更新清單
-BUSY_LOAD_PER_CORE, BUSY = 12, threading.Event()  # 每核負載上限（取值理由見 busy()）；上一次領單時是否忙，變了才寫 log
 TASK = threading.local()  # check：這條執行緒手上 test／build 或 agent 準備時的 check_lease。別的執行緒（模擬器預備）沒有
 
 
@@ -118,9 +118,10 @@ def write_status(**fields) -> None:
     HOME.mkdir(parents=True, exist_ok=True)
     with STATUS.with_suffix(".lock").open("a") as lock:  # run、done 和背景 loop 都會寫：讀、併、換檔在同一把鎖裡做完，舊快照才不會蓋掉剛寫的 halted
         fcntl.flock(lock, fcntl.LOCK_EX)
-        status = {**read_json(STATUS), **fields, "updated": now().isoformat(timespec="seconds")}
-        tmp = STATUS.with_suffix(f".{os.getpid()}.tmp")
-        tmp.write_text(json.dumps(status, ensure_ascii=False, indent=1))
+        status, tmp = read_json(STATUS), STATUS.with_suffix(f".{os.getpid()}.tmp")
+        if "hq" in fields and not (fields.get("handoff") == status.get("handoff") == status.get("retire") == os.getpid() and status.get("hq_want") is (not fields["hq"])):
+            status.update(retire=None, hq_want=None)  # 同 PID 換版時保留未完成的模式交接
+        tmp.write_text(json.dumps({**status, **fields, "updated": now().isoformat(timespec="seconds")}, ensure_ascii=False, indent=1))
         os.replace(tmp, STATUS)
 
 
@@ -214,10 +215,10 @@ def verify(task_id: str, envelope: str, account: str, kinds: tuple) -> tuple[dic
         (hashlib.sha256(canonical(body)).hexdigest() == head.get("body_sha256"), "內容雜湊不合"),
         (isinstance(head.get("nonce"), str) and len(head["nonce"]) >= 16, "nonce 不對"),
         (head.get("nonce") not in read_json(SEEN), "nonce 用過了（重播）"),
+        (os.environ.get("ROA_TOWER_HQ_CHAT") != "1" or "hq_chat" in body, Unready("HQ 專用模式不接一般票")),  # 排最後：票本身不對照樣拒收。若 Worker 仍把一般票租給 HQ，放回重派、不記 nonce
     ]
-    for ok, why in checks:
-        if not ok:
-            raise Rejected(why)
+    if why := next((why for ok, why in checks if not ok), None):
+        raise why if isinstance(why, Unready) else Rejected(why)
     return head, body
 
 
@@ -634,45 +635,34 @@ def snapshot_recipient() -> str:
     return recipient
 
 
-def busy() -> bool:
-    """Mac 的 1 分鐘負載超過核數 × BUSY_LOAD_PER_CORE：領單帶 client.busy，Tower 就不派要模擬器的 test／build，留給別台或等負載降下來。每核 12 是我們加的，不是 Asoul 說的，用來減少高負載時的模擬器失敗，符合條件的其他 runner 仍可接手。"""
-    try:
-        load, limit = os.getloadavg()[0], BUSY_LOAD_PER_CORE * (os.cpu_count() or 1)
-    except OSError:
-        return False
-    if (now := PLATFORM == "macos" and load > limit) != BUSY.is_set():
-        (BUSY.set if now else BUSY.clear)()
-        log(f"1 分鐘負載 {load:.1f}{' 超過' if now else ' 降到'} {limit}{'，先不領模擬器票' if now else ' 以下，恢復領模擬器票'}")
-    return now
-
-
 def claim(kinds: tuple) -> tuple[dict, dict | None]:
     """領一張 kinds 裡的：回傳 (Tower 的回覆, 任務)，喊停或沒任務時任務是 None。任務的 id、lease 已是驗過格式的字串。"""
     renew_if_due()
-    payload: dict = {"kinds": list(kinds)}
+    installed, hq = ME.resolve().parent == HOME.resolve() and not os.environ.get("TOWER_NO_UPDATE"), os.environ.get("ROA_TOWER_HQ_CHAT") == "1"
+    payload: dict = {"kinds": ["hq-chat"] if hq else list(kinds)}  # 舊 Worker 不認得 hq-chat，照既有規則回 kinds_not_allowed，不建立租約
     try:
         payload["recipient"] = snapshot_recipient()
     except (OSError, subprocess.SubprocessError) as e:  # 沒有公鑰只領得到沒封存的任務，其他照常
         log(f"快照公鑰：{e}")
-    installed = ME.resolve().parent == HOME.resolve() and not os.environ.get("TOWER_NO_UPDATE")
-    payload["client"] = {"code": code_hash(), "update": UPDATE_LEVEL if installed else 0, "desktop": bool(security.desktop_user(ME)), **({"busy": True} if busy() else {})}
+    payload["client"] = {"code": code_hash(), "update": UPDATE_LEVEL if installed else 0, "desktop": bool(security.desktop_user(ME)),
+                         **({"busy": True} if security.simulator_busy(PLATFORM, log) else {}), **(r.claim_offer() if kinds == AGENT_KINDS and (r := runs()) else {})}
     if security.desktop_unsettled() or (kinds == AGENT_KINDS and read_json(STATUS).get("state") == "halted"):
         return ({"wait": 15} if kinds == AGENT_KINDS else {"wait": 0, "reason": "desktop_unsettled"}), None
+    if hq and kinds == AGENT_KINDS and ((missing := getattr(r, "chat_missing", None)) is None or "hq_chat" not in payload["client"]):  # 只擋前景。背景不宣告、不帶 client.hq_chat，照送 hq-chat 收喊停和更新訊號
+        raise Unready(f"HQ 專用模式條件不齊（{missing() if missing else '少了同版的 tower_runs.py'}），不領一般票")
     asked, (code, reply) = time.monotonic(), call_json("POST", "/v1/claim", payload)
     if code != 200:
         raise OSError(f"領任務失敗：HTTP {code} {reply}")
     if reply.get("update_required"):  # 封存的任務要新版（快照公鑰）才領得到：叫背景執行緒馬上更新，不等 10 分鐘
         UPDATE_NOW.set()
-    task = reply.get("task")
-    if reply.get("stop") or not task:
+    if reply.get("stop") or not (task := reply.get("task")):
         return reply, None
     if not isinstance(task, dict):
         raise ValueError("任務格式不對")
-    task.update(id=str(task.get("id") or ""), lease=str(task.get("lease") or ""), until=asked + float(task.get("lease_seconds") or 300))
+    task.update(id=str(task.get("id") or ""), lease=str(task.get("lease") or ""), until=asked + float(task.get("lease_seconds") or 300), account=str(reply.get("account") or ""))
     if not TASK_ID.match(task["id"]) or not LEASE_RE.match(task["lease"]):  # id 會進路徑和 curl 設定，先擋
         raise ValueError("任務 id 或 lease 格式不對")
-    sealed = task.get("sealed") or {}
-    SEALED[task["id"]] = {k: v for k, v in sealed.items() if SHA.match(str(k)) and SHA.match(str(v))} if isinstance(sealed, dict) else {}
+    SEALED[task["id"]] = {k: v for k, v in sealed.items() if SHA.match(str(k)) and SHA.match(str(v))} if isinstance(sealed := task.get("sealed") or {}, dict) else {}
     return reply, task
 
 
@@ -680,8 +670,8 @@ def once(single: bool = False) -> dict:
     """領一張做完。若準備期間才出現復原記號，將原因交回 loop，先復原再領單。"""
     reply, task = claim(LOOP_KINDS)
     if not task:
-        if not single and not reply.get("stop") and not reply.get("reason") and reply.get("wait", 60) and (ME.parent / "tower_agent.py").exists():
-            agent().SIMS.prepare()  # 一次性雲端 Mac 趁沒單先備好模擬器。帳號有任務、復原占著，或別的安裝正在備，就留待下次
+        if not single and not reply.get("stop") and not reply.get("reason") and reply.get("wait", 60) and (ME.parent / "tower_agent.py").exists() and os.environ.get("ROA_TOWER_HQ_CHAT") != "1":
+            agent().SIMS.prepare()  # 一次性雲端 Mac 趁沒單先備好模擬器（HQ 背景不領 test、build，不備）。帳號有任務、復原占著，或別的安裝正在備，就留待下次
         return {"stop": bool(reply.get("stop")), "wait": reply.get("wait", 60), "did": None, "reason": reply.get("reason")}
     task_id, lease, account, stop, nonce, sent, cleanup_error = task["id"], task["lease"], str(reply.get("account") or ""), False, None, False, None
     (pool := getattr(sys.modules.get("tower_agent"), "SIMS", None)) and pool.wanted.set()  # 這個安裝的模擬器預備還拿著 desktop.lock：叫它做完手上那步就放，任務不等它備完（模組載入過才可能在預備）
@@ -748,14 +738,11 @@ def loop(single: bool = False) -> int:
         print(f"tower: {OPENSSL} 是 {version.strip() or '?'}，要 OpenSSL 3（重跑 install.sh）", file=sys.stderr)
         return 2
     HOME.mkdir(parents=True, exist_ok=True)
-    lock = (HOME / "loop.lock").open("w")
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        print("tower: 這台已經有一個 loop 在跑")
-        return 0
+    if not security.try_lock(lock := (HOME / "loop.lock").open("w")):
+        return print("tower: 這台已經有一個 loop 在跑") or 0
     security.desktop_modules(ME) and agent().desktop_module()  # 一開始就載入：之後自動更新換掉磁碟上的檔，這個 loop 仍整套用同一版
-    write_status(state="idle", loop=True, stopped=False, url=URL, pid=os.getpid(), code=code_hash(), handoff=None if single else os.getpid(), retire=None)  # 前景的換版交接只有持續的 loop 宣告：once 重開會變成常駐
+    pid, hq = os.getpid(), os.environ.get("ROA_TOWER_HQ_CHAT") == "1"
+    write_status(state="idle", loop=True, stopped=False, url=URL, pid=pid, code=code_hash(), handoff=None if single else pid, hq=hq)
     def halt(prefix: str, error: str) -> int:
         log(f"{prefix}：{error}")
         write_status(state="halted", loop=False, stopped=True, error=error[:300])  # 復原停單：run、run --loop 看到就結束，不重開
@@ -774,12 +761,14 @@ def loop(single: bool = False) -> int:
             if error := leftover_desktop():
                 return halt("領單前沒收掉上次的桌面，記號留著", error)
         if ended is not None:  # once 領過的那張有了結果，仍在的記號也收妥：不領第二張
-            write_status(loop=False)
-            return ended
+            return write_status(loop=False) or ended
         if not restart:  # 第一輪：復原完才備任務帳號、開背景執行緒
             security.ensure_job_user(log)
             restart = agent().start_chores(single) if ME.with_name("tower_agent.py").is_file() else threading.Event()
-        if restart.is_set() or (not single and read_json(STATUS).get("retire") == os.getpid()):  # 換版只在這裡交接（自己更新了，或 run 留話說這個 loop 是舊版）：兩張之間，沒有在途領單。once 不接受留話，只領一張、照自己的結束碼結束
+        if (retired := not single and (status := read_json(STATUS)).get("retire") == pid) and status.get("hq_want") is (not hq):  # 在途的領單與任務已做完，由前景照目標模式重開
+            write_status(loop=False, retire=None, hq_want=None)
+            return log("前景換了模式，loop 在兩張之間結束") or 0
+        if restart.is_set() or retired:  # 換版只在這裡交接（自己更新了，或 run 留話說這個 loop 是舊版）：兩張之間，沒有在途領單。once 不接受留話，只領一張、照自己的結束碼結束
             agent().reopen(lock)
         try:
             got = once(single)
@@ -810,6 +799,15 @@ def agent():
     import tower_agent
     tower_agent.T = sys.modules[__name__]
     return tower_agent
+
+
+def runs():
+    """用安裝目錄現在的 tower_runs.py：檔案換過就重新載入（security.sibling_module），缺檔、載不進來或 API 不相容都不宣告指定模型。"""
+    with suppress(Exception):
+        if getattr(mod := security.sibling_module(ME, "tower_runs"), "API", 0) == 3:
+            vars(mod)["T"] = sys.modules[__name__]
+            return mod
+    return None
 
 
 def hold(minutes: float | None) -> int:
@@ -906,7 +904,8 @@ def show_status() -> int:
 
 if __name__ == "__main__":
     with_args = {"enroll": enroll, "child-token": lambda rest: agent().child_token(rest), "report-token": lambda rest: agent().child_token(rest, report=True),
-                 "task-exec": lambda rest: agent().task_exec(rest), "done": lambda rest: agent().agent_done(rest)}  # 後面的參數自己解析
+                 "task-exec": lambda rest: agent().task_exec(rest), "done": lambda rest: agent().agent_done(rest),
+                 "runs": lambda rest: (r := runs()) and r.main(rest) or (0 if r else sys.exit("tower: 少了同版的 tower_runs.py"))}  # 後面的參數自己解析
     if sys.argv[1:2] and sys.argv[1] in with_args:
         sys.exit(with_args[sys.argv[1]](sys.argv[2:]))
     if sys.argv[1:3] == ["run", "--loop"]:

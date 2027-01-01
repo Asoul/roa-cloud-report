@@ -4,7 +4,7 @@
 
 ## 1. 安裝（一次）
 
-這頁和 `install.sh` 都由 Tower 發。下載後用收到的那句話核對 SHA-256，符合才執行。若不合，可能剛換版，停下不要執行，回報給發送者或主串「雜湊不合，請重拿一句」。
+這頁和 `install.sh` 都由 Tower 發。要跑 HQ 測試串或從 HQ 切回一般模式，安裝前先看[本節的回報設定](#installsh-會裝的-hook可以不裝)。下載後用收到的那句話核對 SHA-256，符合才執行。若不合，可能剛換版，停下不要執行，回報給發送者或主串「雜湊不合，請重拿一句」。
 
 ```sh
 curl -fsSL {{TOWER_URL}}/install.sh -o ~/roa-install.sh &&
@@ -12,25 +12,28 @@ python3 -c 'import hashlib,sys; h=hashlib.sha256(open(sys.argv[1],"rb").read()).
 sh ~/roa-install.sh {{TOWER_URL}}
 ```
 
-`install.sh` 用 apt（Linux）或 Homebrew（Mac）補裝缺少的 `age` 和 OpenSSL 3，Linux 另補 bubblewrap。它把 `tower.py`、`tower_agent.py`、`tower_desktop.py`、`tower_security.py`、`tower_unpack.py`、`release.py` 放到 `~/.roa-tower/`。有 Claude Code 時另外裝 `report.py` 和回報用量的 hook（先讀下方說明再決定）。這些 Python 檔逐一核對 `install.sh` 釘選的 SHA-256，不符就不裝。不想裝 hook 時，把上面的最後一行換成下面這行。
+`install.sh` 用 apt（Linux）或 Homebrew（Mac）補裝缺少的 `age` 和 OpenSSL 3，Linux 另補 bubblewrap。它把 `tower.py`、`tower_agent.py`、`tower_desktop.py`、`tower_security.py`、`tower_unpack.py`、`tower_chat.py`、`tower_runs.py`、`release.py` 放到 `~/.roa-tower/`。這 8 個檔案全部下載並核對 `install.sh` 釘選的 SHA-256 後，才取得與自動更新共用的 `~/.roa-tower/install.lock` 逐檔替換，最後換 `tower.py`。任一檔下載失敗或雜湊不符，舊 runner 照常可用。有 Claude Code 時繼續持鎖安裝回報用的 `report.py`、`tower_security.py` 和 hook（先讀下方說明再決定）。回報安裝失敗不會回復舊 runner。不想裝 hook 時，把上面的最後一行換成下面這行。
 
 ```sh
 sh ~/roa-install.sh {{TOWER_URL}} --no-report
 ```
 
-最後一行是「裝好了」才繼續。連不到網址時，跟人說一聲就停，可能是網路白名單沒有 Tower 的網域。
+最後一行是「裝好了」才繼續。連不到網址時，HQ 測試機先照[下方的連線檢查](#installsh-會裝的-hook可以不裝)確認測試站網域。仍連不到就跟人說一聲並停下，可能是網路白名單沒有 Tower 的網域。
 
 ### install.sh 會裝的 hook（可以不裝）
 
 這台有 Claude Code（有 `~/.claude` 或 `claude` 指令）時，install.sh 會把 `report.py`、`tower_security.py` 放到 `~/.claude/cloud-inbox/`，在 `~/.claude/settings.json` 加 `Stop` 和 `SessionEnd` hook，每輪結束在背景跑一次。`tower.py` 的背景 loop 也每 10 分鐘叫它送一次，即使 agent 在等工作也能回報。暫存滿了、Mini 還沒收走時，`report.py retry` 會在背景每 10 到 15 分鐘補送，最多 72 小時。
 
-- 送什麼：這台 `~/.claude/projects` 底下所有對話紀錄（`.jsonl`，含子 agent）上次送完之後新增的完整行。內容是對話原文（訊息、工具呼叫和輸出），不只是 token 數字。
+- 送什麼：`report.py` 從 `~/.claude/projects`（可用 `CLOUD_INBOX_PROJECTS` 改目錄）送出一般對話與子 agent 的 `.jsonl` 自上次回報後新增的完整行。內容是對話原文（訊息、工具呼叫和輸出），不只是 token 數字。HQ 測試串不回報：它的 Claude 以任務目錄 `hq-chat-<32 位小寫十六進位>` 為 cwd，沿用這台的 Claude 設定目錄和登入。`report.py` 略過目錄名為 `hq-chat-<32 位小寫十六進位>` 或以 `-hq-chat-<32 位小寫十六進位>` 結尾的目錄及其下所有檔案，掃描起點本身在這類目錄內時也整個略過，預設和自訂掃描起點都一樣，原檔留給同串 `--resume` 續聊。
 - 怎麼送：用 Mini 的 age 公鑰（`report.py` 的 `PUBLIC_KEY`）加密後送到這個 Tower。Tower 只存密文，只有 Mini 的私鑰解得開；Mini 解開後存一份副本，用來統計 token 用量和 Tower 等工作時的空轉次數。
 - 不送什麼：不另外上傳 `~/.roa-tower/` 的 key 檔、環境變數或其他檔案。出現在對話或工具輸出裡的 token 會隨原文加密送出。`report.py` 裡沒有 Mini 的任何 key，只有加密用的公鑰。
 - 怎麼驗證：請求先不帶 key（靠這個環境的 network secret 在 proxy 補上）；回 401（沒設 network secret）且 `~/.roa-tower/key` 是自己的一般檔、權限 600、私用 `key-binding.json` 的來源及雜湊對應這把 key 與目的站時，才把那把報到 key 經 curl stdin 放進 `X-Inbox-Key` header 驗證（不寫進 log 或上傳內容），記在 `~/.claude/cloud-inbox/auth`。Claude 帳號的 `*` 和只回報的 `report` 都能寫 `transcript`，其他來源回 403，不影響工作。
 - 不裝的話：Tower 照樣能領工作、交成果、提問，只是這台的 token 用量和空轉次數不會計入統計。
-- 自己判斷：`{{TOWER_URL}}/install.sh`、`{{TOWER_URL}}/report.py` 可以先讀。這台的對話裡有不該離開這台的東西，或你的規則不准上傳對話紀錄，就用 `--no-report`。已經裝了想拿掉：刪掉 `~/.claude/settings.json` 裡指令含 `cloud-inbox/report.py` 的那兩個 hook，再刪掉 `~/.claude/cloud-inbox/report.py`（loop 只在這個檔在時才送）。
-- 自動更新：`tower.py` 和 `tower_agent.py` 都在 `TOWER_HOME`（預設 `~/.roa-tower/`）時，`tower.py loop` 才會自動更新。背景執行緒啟動時先檢查一次，之後預設每 10 分鐘再讀 `{{TOWER_URL}}/update.json`（Mini 部署時用簽任務的同一把 Ed25519 簽的各檔 SHA-256）。簽章、對象、時間和下載檔的雜湊都對，才換掉 `tower_unpack.py`、`tower_security.py`、`tower_desktop.py`、`tower_agent.py`、`tower.py` 和已裝的 `report.py`、`release.py`，有裝回報就一起換那邊的 `tower_security.py`。清單裡新版多的 `.py` 檔也一樣驗過才裝在 `tower.py` 旁。已知檔案中只補裝缺少的 `tower_unpack.py`、`tower_security.py` 和 `tower_desktop.py`，`report.py`、`release.py` 沒裝就不裝。`tower.py` 啟動時就要載入 `tower_security.py` 和 `tower_unpack.py`，缺一支就無法啟動。只有已在跑的 loop 能在下一次檢查補回後來不見的那份。啟動時缺 `tower_desktop.py` 可在第一次檢查補上。換檔後通常在兩張任務之間重開，單換 `tower_desktop.py` 也一樣。若一次性雲端 Mac 沒指定 `TOWER_JOB_USER`，啟動時有桌面復原記號又缺 `tower_desktop.py`，`loop` 會在啟動背景執行緒前先檢查更新，有換檔就立即重開，復原完成才領單。兩種情況下，只換 `report.py`、`release.py` 都不重開。設 `TOWER_NO_UPDATE=1` 可關閉自動更新（任何非空值都會關閉），不影響運作中 loop 的定時回報。
+- 自己判斷：`{{TOWER_URL}}/install.sh`、`{{TOWER_URL}}/report.py` 可以先讀。這台的對話裡有不該離開這台的東西，或你的規則不准上傳對話紀錄，就用 `--no-report`。這只略過本次安裝回報，不移除舊設定。已經裝了想拿掉，先從 `~/.claude/settings.json` 移除 `Stop`、`SessionEnd` 裡指令含 `cloud-inbox/report.py` 的兩個 hook，再刪掉 `~/.claude/cloud-inbox/report.py`。背景 `loop` 用的是啟動時的 `CLOUD_INBOX_HOME`（未設或空字串時用 `~/.claude/cloud-inbox`）。若另設了目錄，連那裡的 Tower 回報器 `report.py` 也要刪掉，並確認測試環境沒有指向其他已裝回報器的目錄。
+- **HQ 專用測試機**用獨立、沒啟用過回報的測試環境，安裝時加 `--no-report`。沿用同一站的環境換模式時，先收妥原模式的前景票（交件、結案或等租約逾時）。背景交接、「模式不接手」和停單後按模式恢復領單見[第 3 節](#3-一直領工作)。切到 HQ 前照上面停用回報，等舊版 `report.py send` 和正在送件的 `retry` 退出再啟動 HQ。移除程式後，已開始的傳送仍會重掃目錄。切回一般模式要恢復回報時，先確認舊版 `report.py retry` 已退出（等候中的程序在程式移除後下次醒來會退出），再照第 1 步核對雜湊、重裝。沿用自訂 `CLOUD_INBOX_HOME` 時，還要從預設安裝位置複製新版 `report.py` 和 `tower_security.py` 到該目錄。
+  - 看到「HQ 專用模式條件不齊」時，檢查 `CLAUDE_CODE_REMOTE=true`、`TOWER_NO_RUNS` 為空或未設、`claude` 可執行，且 `~/.roa-tower/` 有相容、可載入的 `tower_runs.py` 和 `tower_chat.py`。缺項的程序不送領單請求。`run` 印出原因，`run --loop` 和背景 `loop` 寫入 `tower.log`，背景錯誤也記在 `status.json` 並顯示在等候摘要。補回檔案後會重試，環境變數改動要重開對應程序才生效。一直等不到啟動票時，查測試站 Worker 是否仍是不認得 `hq-chat` 的舊版。它在建立租約前就不派票，一般票留在原位、不耗次數。若領到一般票，先查第 3 節的前綴和背景 `loop` 的啟動環境。`tower.log` 出現「HQ 專用模式不接一般票」表示 Worker 已把一般票租給這台並用掉一次嘗試，runner 會嘗試放回。核對前景、背景的 runner 版本和測試站 Worker 版本。舊 runner 仍送一般 `kinds` 時，忽略 `client.hq_chat` 的舊 Worker 就可能租出一般票。按任務編號查放回結果。「放回重派未確認」表示沒收到成功回覆，放回成功也要有剩餘次數才會重派。
+  - 用同一個 Claude 雲端環境檢查連線，不帶 token 或 key。從公開 repo 讀本頁時，先把雙大括號和其中的文字換成測試站的 `<Tower 網址>`。從 `/start` 讀時可直接執行 `curl -sS -o /dev/null -w 'HTTP %{http_code} CONNECT %{http_connect}\n' '{{TOWER_URL}}/v1/health'`。預期看到 `HTTP 200`。若看到 `CONNECT 403`（proxy 回 `connect_rejected`），到 Claude Code 網頁新對話的環境設定，確認該環境的 Allowed domains 包含測試站網域。補上後開新 session 再測。
+- 自動更新：`tower.py` 和 `tower_agent.py` 都在 `TOWER_HOME`（預設 `~/.roa-tower/`）時，`tower.py loop` 才會自動更新。背景執行緒啟動時先檢查一次，之後預設每 10 分鐘再讀 `{{TOWER_URL}}/update.json`（Mini 部署時用簽任務的同一把 Ed25519 簽的各檔 SHA-256）。簽章、對象、時間和下載檔的雜湊都對，才換掉 `tower_unpack.py`、`tower_security.py`、`tower_desktop.py`、`tower_chat.py`、`tower_runs.py`、`tower_agent.py`、`tower.py` 和已裝的 `report.py`、`release.py`，有裝回報就一起換那邊的 `tower_security.py`。清單裡新版多的 `.py` 檔也一樣驗過才裝在 `tower.py` 旁。已知檔案中只補裝缺少的 `tower_unpack.py`、`tower_security.py`、`tower_desktop.py`、`tower_chat.py` 和 `tower_runs.py`，`report.py`、`release.py` 沒裝就不裝。`tower_runs.py` 缺檔、載不進來或 API 與 `tower.py` 不相容時，不宣告指定模型。每次宣告都看安裝目錄當下的檔，已在跑的 loop 換檔後也不沿用舊模組。自動更新可補回相容版本。`tower.py` 啟動時就要載入 `tower_security.py` 和 `tower_unpack.py`，缺一支就無法啟動。只有已在跑的 loop 能在下一次檢查補回後來不見的那份。啟動時缺 `tower_desktop.py` 可在第一次檢查補上。換檔後通常在兩張任務之間重開，單換 `tower_desktop.py` 也一樣。若一次性雲端 Mac 沒指定 `TOWER_JOB_USER`，啟動時有桌面復原記號又缺 `tower_desktop.py`，`loop` 會在啟動背景執行緒前先檢查更新，有換檔就立即重開，復原完成才領單。兩種情況下，只換 `report.py`、`release.py` 都不重開。設 `TOWER_NO_UPDATE=1` 可關閉自動更新（任何非空值都會關閉），不影響運作中 loop 的定時回報。
 
 ## 2. 報到（一次）
 
@@ -46,15 +49,14 @@ python3 ~/.roa-tower/tower.py enroll - --url {{TOWER_URL}}
 
 ## 3. 一直領工作
 
-- **Claude Code** 用 Bash 的 `run_in_background`（timeout `7200000`）執行 `python3 ~/.roa-tower/tower.py run --loop --minutes 110`，隨即結束這一輪。收到完成通知再讀輸出，等候期間不用模型額度。
+- **Claude Code** 用 Bash 的 `run_in_background`（timeout `7200000`）執行 `python3 ~/.roa-tower/tower.py run --loop --minutes 110`，隨即結束這一輪。收到完成通知再讀輸出，等候期間不用模型額度。**HQ 專用測試機**的安裝、前置條件、連線檢查、逐字稿隔離和模式切換見[第 1 節](#installsh-會裝的-hook可以不裝)。前景和背景各自從啟動環境讀開關。每次等候、看進度和重跑都保留 `ROA_TOWER_HQ_CHAT=1`。首次用 `ROA_TOWER_HQ_CHAT=1 python3 ~/.roa-tower/tower.py run --loop --minutes 55`，看進度用 `ROA_TOWER_HQ_CHAT=1 python3 ~/.roa-tower/tower.py run`。等滿照末行重跑（Claude Code 會帶 `--minutes 110`），拿掉前綴就可能領到一般 `research`。
 - **其他 agent** 在前景執行 `python3 ~/.roa-tower/tower.py run --loop`，最多等 9 分鐘，工具 timeout 設 `600000`（10 分鐘）。
 - 如果曾用 `/loop` 或排程重跑這個指令，先取消，也不要再設。每次排程叫醒 agent 都會用掉模型額度。
-- **等待**　背景循環領 `test`、`build`，驗 Mini 簽章後執行並加密交回。前景領 `code`、`review`、`research`。`run --loop` 約每 15 秒檢查背景循環，意外退出就重開。等滿印摘要和下一步。Tower 喊停時，兩種 `run` 都等背景循環自己收到喊停才印「可以結束」：它送出的領單請求、手上的 `test`、`build` 和收尾都先做完。等滿時背景還沒確認，就照常印摘要和下一步，照做重跑，不要結束 session。要看進度用 `python3 ~/.roa-tower/tower.py run`，最多 8 分鐘，只在啟動時確認背景循環有沒有在跑。「錯誤：…；loop 會自己重試」只反映 `status.json` 上次記下的錯誤，無法據此確認背景循環仍在跑。
-- **換版**　磁碟上的 `tower.py` 換了版，`run` 啟動時、`run --loop` 啟動及等待時會要還在跑舊版的背景循環換版。背景循環把送出的領單請求和領到的任務處理完，在兩張之間自己重開成新版，不會被中途收掉，`run` 照常印「背景 loop 在跑」。2.12.25 以前啟動的背景循環不會交接，前景也不收掉它：它靠自己的自動更新換版，或由維運正常停掉後，下一次 `run` 再開新版的。手動跑的 `tower.py once` 也不交接：它至多領一張就結束，不會重開成常駐的背景循環。背景循環有任務、自建帳號的復原記號還在或已停單時，這次不留話。`TOWER_NO_UPDATE` 非空或 `tower.py` 不在 `TOWER_HOME` 時不換。從 2.10.1 起，`run --loop` 每次領 `code`、`review`、`research` 前，還會比對自己啟動時記下的 `tower.py`、`tower_agent.py`、`tower_security.py`。有變就重開自己接著等，不看 `TOWER_NO_UPDATE`。截止時間不變，摘要算入重開前完成的 `test`、`build`。
-- **復原與停單**　背景循環在清理上次的桌面時，兩種 `run` 照常等候；清不掉就停單。判定、範圍和原因在 README 的[任務隔離](README.md#任務隔離)，照這頁做不用讀。
-  兩種 `run` 讀到 `halted` 時都顯示原因，以結束碼 2 結束，不換版、不重開背景循環、不顯示手上任務，也不領新單。還沒印出 `TASK.md` 的票（含指令工具被切斷、準備到一半或備妥還沒印出的）遇到停單或租約失效會自動放掉、不再續租，重開 `run` 時手上那張已失效或還沒備妥的也會收掉，都不用處理，租約、交付和放票的判定在 README 的[協定](README.md#協定摘要)。停單前已印出 `TASK.md` 的任務照常做完，租約有效就能用 `done` 交回。停單期間，`done` 在交件成功、這張已失效（租約沒了）或手上沒有任務時，印完結果就顯示停單原因，結束碼不變（前兩種是 0，沒有任務是 1）。回答、截圖、報告或成果大小沒過檢查時，只印要改什麼，結束碼 1，不附停單提示，改好再跑 `done`。看到末行「背景 loop 已停單」就停下，不重跑，也不要自行執行 `tower.py loop`。維運會依同一行的原因和 `tower.log` 恢復領單。若顯示「背景 loop 啟動失敗」，結束碼為 1，查列出的 `loop.out`。
-- 它說「手上有一張 code／review／research 任務」時：讀它給的 `TASK.md`（Mini 簽過的工作說明）照做。`task-exec` 和 `done` 只認 `run` 印過 `TASK.md` 的那張；工具被切斷、沒看到那一行就重跑 `run`，它會重印。`code`、`review` 有快照工作目錄：直接修改它，快照程式與測試用 `python3 ~/.roa-tower/tower.py task-exec <指令> [參數]` 執行，結束碼是指令自己的。`task-exec` 須有有效租約、快照工作目錄和指令，缺一樣就不啟動，印「task-exec 需要有效租約、快照工作目錄及指令」並回 2（工具沒裝好回 70）。租約失效時執行 `done` 收掉這張。`research` 沒有快照工作目錄，不能用 `task-exec`，報告寫進指定的 `report.md`。有 `schema.json` 時還要照格式寫 `answer.json`。做完執行 `python3 ~/.roa-tower/tower.py done`（做不了就 `done --gave-up "原因"`），再照 `done` 的最後一行做。`done` 交了或這張不用交了回 0，手上沒有任務或成果沒過檢查回 1，key 失效回 3。
-- 照輸出最後一行做，不用說話、總結或問人。說「可以結束」（結束碼 0）、「背景 loop 已停單」（2）或 key 被撤、過期（3）時就停下，不要重跑。key 被撤或過期需用新的報到 token。工具逾時後，背景的 `test`、`build` 循環仍可繼續。若沒收到上述停下的指示，也沒有指令正在等工作，再重跑同一指令。
+- **等待**　一般 runner 的背景循環領 `test`、`build`，驗 Mini 簽章後執行並加密交回。前景領 `code`、`review`、`research`。HQ 專用測試機的前景和背景都只要求 `hq-chat`，前景另帶 `client.hq_chat` 領雲端串，背景只處理更新和喊停。delegate 負責對話和結案，外層不讀 `TASK.md`、不跑 `done`。看到「HQ 專用模式條件不齊」或「HQ 專用模式不接一般票」時照[第 1 節](#installsh-會裝的-hook可以不裝)排查。印「背景 loop 不是…模式」時照常等，讓原背景循環處理完在途工作。舊版背景沒記模式時，一般前景照常領單或重印手上的票，HQ 前景仍須交接。看到「…模式不接手」（結束碼 1）就停下，由維運用原模式收妥手上的票，或讓無法交接的背景循環正常結束，不要自行改前綴重跑。有指定模型或強度並交給巢狀 Claude 的票，由 delegate 代跑和交件，外層繼續等。若由 `--self` 的宣告接單，外層仍要照印出的 `TASK.md` 工作。委派期間遇到 401，即使缺 `tower_runs.py` 或背景已停單，兩種 `run` 也會等群組結束，清掉該租約才回 3。模式判定、委派收尾與 HQ 等待期限、逾時後續取或另開串的方式見 [README 協定摘要](https://github.com/Asoul/roa-cloud-report#協定摘要)。兩種 `run` 在等候期間約每 15 秒檢查背景模式，交接完成後按前景模式開新循環。`run --loop` 也會重開意外退出的背景循環，等滿印摘要和下一步。Tower 喊停時，兩種 `run` 都會等背景循環確認喊停，處理完在途的領單請求、手上的 `test`、`build` 和委派票，才印「可以結束」。等滿時背景還沒確認或委派還沒收妥，就照常印摘要和下一步，照做重跑，不要結束 session。一般 runner 看進度用 `python3 ~/.roa-tower/tower.py run`，一般等候最多 8 分鐘。「錯誤：…；loop 會自己重試」只反映 `status.json` 上次記下的錯誤，無法據此確認背景循環仍在跑。
+- **換版**　兩種 `run` 在啟動和等候時也會比對磁碟上與背景執行中的 `tower.py`。模式相同、只換版時，背景循環在兩張任務之間重開，`run` 顯示「背景 loop 在跑」。沒記模式的舊版也可能在跑 HQ。一般前景要求它換版時會留下目標模式，重開後若仍是 HQ，就在領單前結束，由前景開一般循環。`TOWER_NO_UPDATE` 非空或 `tower.py` 不在 `TOWER_HOME` 時，前景不要求自動換版。舊版、`once` 和桌面復原時的交接條件見 [README 任務隔離](https://github.com/Asoul/roa-cloud-report#任務隔離)。從 2.10.1 起，`run --loop` 每次領 `code`、`review`、`research` 前，還會比對自己啟動時記下的 `tower.py`、`tower_agent.py`、`tower_security.py`。這版也比對 `tower_runs.py`。檔案改變、移除或補回就重開自己接著等，不看 `TOWER_NO_UPDATE`。截止時間不變，摘要算入重開前完成的 `test`、`build`。缺少相容的 `tower_runs.py` 時，有效委派票會保留成果、等模組補回，期間不領新票。若逐檔替換中斷，這版 `tower_agent.py` 搭配沒有 `runs()` 的舊 `tower.py` 仍能交付一般票。照第 1 節重裝可補齊同版模組。
+- **復原與停單**　兩種 `run` 都會等背景循環清理上次的桌面。清理失敗就停單，原因與復原步驟見 README 的[任務隔離](https://github.com/Asoul/roa-cloud-report#任務隔離)。看到 `halted` 時，兩種 `run` 都會顯示原因、回 2，不換版、不重開背景循環、不顯示手上任務，也不領新單。若手上委派票的同一份租約已記 401，即使 delegate 還沒接手，也先照上方等待那項收妥、回 3。停單原因留著，仍在停單時再執行會回 2。其餘未交付的票由程式自動放掉，租約與交付判定見[協定摘要](https://github.com/Asoul/roa-cloud-report#協定摘要)。停單前已交給外層 agent 的任務照常做完，租約有效就能用 `done` 交回；交給 delegate 的由它收尾。停單期間，`done` 在交件成功、這張已失效（租約沒了）或手上沒有任務時，印完結果就顯示停單原因，結束碼不變（前兩種是 0，沒有任務是 1）。回答、截圖、報告或成果大小沒過檢查時，只印要改什麼，結束碼 1，不附停單提示，改好再跑 `done`。看到「背景 loop 已停單」就停下，不重跑，也不要自行執行 `tower.py loop`。維運依同一行的原因和 `tower.log`，照 README 的[維運恢復領單](https://github.com/Asoul/roa-cloud-report#任務隔離)按原模式恢復，HQ 專用測試機要帶 `ROA_TOWER_HQ_CHAT=1`。若顯示「背景 loop 啟動失敗」，結束碼為 1，查列出的 `loop.out`。
+- 它說「手上有一張 code／review／research 任務」時：讀它給的 `TASK.md`（Mini 簽過的工作說明）照做。外層只對 `run` 印出這行的票執行 `task-exec` 或 `done`。工具被切斷、沒看到這行就重跑 `run`，它會重印。`code`、`review` 有快照工作目錄：直接修改它，快照程式與測試用 `python3 ~/.roa-tower/tower.py task-exec <指令> [參數]` 執行，結束碼是指令自己的。`task-exec` 須有有效租約、快照工作目錄和指令，缺一樣就不啟動，印「task-exec 需要有效租約、快照工作目錄及指令」並回 2（工具沒裝好回 70）。外層手上那張租約失效時執行 `done` 收掉。`research` 沒有快照工作目錄，不能用 `task-exec`，報告寫進指定的 `report.md`。有 `schema.json` 時還要照格式寫 `answer.json`。做完、做不了和到期前交棒都照 `TASK.md` 寫的做：外層 agent 做完執行 `python3 ~/.roa-tower/tower.py done`（做不了就 `done --gave-up "原因"`），再照 `done` 的最後一行做。巢狀 Claude 用 `mcp__tower__task_exec` 執行快照指令，做完直接結束，做不了先寫 `gave_up.txt`。這類票由 delegate 代交，外層不執行 `done`。`done` 交了或這張不用交了回 0，手上沒有任務或成果沒過檢查回 1，key 失效回 3。
+- 照輸出最後一行做，不用說話、總結或問人。說「可以結束」（結束碼 0）、「模式不接手」（1）、「背景 loop 已停單」（2）或 key 被撤、過期（3）時就停下，不要重跑。key 被撤或過期需用新的報到 token。工具逾時後，背景的 `test`、`build` 循環仍可繼續。若沒收到上述停下的指示，也沒有指令正在等工作，再重跑同一指令。
 
 ## 4. 發版（有人說「發版」時）
 
@@ -106,6 +108,6 @@ python3 ~/.roa-tower/tower.py send-media <專案> <影片檔> [--name <檔名>] 
 
 ## 這樣安全嗎（照實說）
 
-- agent 讀得到報到後存在這台的 key，被誘導時也可能拿去用。每把 key 的權限由來源和報到 token 決定。例如 Grok Mac 預設能領 macOS 的 `test`、`build` 和未帶 `tools` 的 `code`，能交成果、提問。
+- 外層 agent 讀得到報到後存在這台的 key，被誘導時也可能拿去用。每把 key 的權限由來源和報到 token 決定。例如 Grok Mac 預設能領 macOS 的 `test`、`build` 和未帶 `tools` 的 `code`，能交成果、提問。
 - 有人拿用過的 token 再來報到時，Tower 會拒絕、立刻撤掉那張 token 換出的 key，並通報 Mini。這台也得重新報到。
 - 任務都有 Mini 的 Ed25519 簽章，`tower.py` 驗過才跑；快照加密給這台的公鑰（私鑰 `~/.roa-tower/snapshot.key`），成果用 Mini 的公鑰加密，Tower 只看得到密文。

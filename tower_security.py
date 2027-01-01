@@ -1,14 +1,14 @@
 """Credential, export, and job boundaries shared by the installed Tower clients."""
 from __future__ import annotations
 
-import fcntl, grp, hashlib, io, json, os, pwd, re, shutil, socket, stat, subprocess, sys, tarfile, tempfile, threading, time, zipfile
+import errno, fcntl, grp, hashlib, io, json, os, pwd, re, shutil, signal, socket, stat, subprocess, sys, tarfile, tempfile, threading, time, types, zipfile
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 from urllib.parse import urlsplit
 
 ORIGIN = re.compile(r"https://(?:[a-z0-9.-]+|\[[0-9a-f:]+\])(?::[0-9]{1,5})?/?", re.I | re.ASCII)
-UPDATE_FILES = ("tower_unpack.py", "tower_security.py", "tower_desktop.py", "tower_agent.py", "tower.py", "release.py", "report.py")  # 簽章與更新共用，先換相依檔
+UPDATE_FILES = ("tower_unpack.py", "tower_security.py", "tower_desktop.py", "tower_chat.py", "tower_runs.py", "tower_agent.py", "tower.py", "release.py", "report.py")  # 簽章與更新共用，先換相依檔
 
 
 @contextmanager
@@ -125,6 +125,22 @@ def https_origin(url: str) -> str:
     return "https://" + (f"[{host}]" if ":" in host else host) + (f":{parsed.port}" if parsed.port not in (None, 443) else "")
 
 
+TEST_STATION_PATH = "/test"
+
+
+def is_test_station(url: str) -> bool:
+    return urlsplit(url).path == TEST_STATION_PATH
+
+
+def tower_base(url: str) -> str:
+    suffix = TEST_STATION_PATH if is_test_station(url) else ""
+    return https_origin(url.removesuffix(suffix)) + suffix  # Bind the runner key to the test path too.
+
+
+def runner_key_header(url: str) -> str:
+    return "X-Tower-Test-Key" if is_test_station(url) else "X-Inbox-Key"
+
+
 def start_sentence(url: str, pin: str, token: str, page: str = "start", action: str = "照做") -> str:
     """Mini 與雲端主串共用的報到指令，附上 Mini 確認的安裝檔雜湊。"""
     return f"讀 {url}/{page} {action}；install.sh 的 SHA-256 必須是 {pin}，不合就停下回報、不要執行，{'回報' if page == 'report' else '報到'} token 是 {token}"
@@ -143,7 +159,7 @@ def private_text(path: Path) -> str:
 
 
 def binding(key: str, url: str) -> dict:
-    return {"origin": https_origin(url), "sha256": hashlib.sha256(key.encode()).hexdigest()}
+    return {"origin": tower_base(url), "sha256": hashlib.sha256(key.encode()).hexdigest()}
 
 
 def file_key(path: Path, url: str) -> str:
@@ -185,8 +201,36 @@ def checked_job_user(name: str):
     return user
 
 
+BUSY_LOAD_PER_CORE, BUSY = 12, threading.Event()  # 每核負載上限（取值理由見 simulator_busy()）；上一次領單時是否忙，變了才寫 log
+
+
+def simulator_busy(platform: str, log) -> bool:
+    """Mac 的 1 分鐘負載超過核數 × BUSY_LOAD_PER_CORE：領單帶 client.busy，Tower 就不派要模擬器的 test／build，留給別台或等負載降下來。每核 12 是我們加的，不是 Asoul 說的，用來減少高負載時的模擬器失敗，符合條件的其他 runner 仍可接手。"""
+    try:
+        load, limit = os.getloadavg()[0], BUSY_LOAD_PER_CORE * (os.cpu_count() or 1)
+    except OSError:
+        return False
+    if (now := platform == "macos" and load > limit) != BUSY.is_set():
+        (BUSY.set if now else BUSY.clear)()
+        log(f"1 分鐘負載 {load:.1f}{' 超過' if now else ' 降到'} {limit}{'，先不領模擬器票' if now else ' 以下，恢復領模擬器票'}")
+    return now
+
+
 def desktop_modules(runner: Path) -> bool:
     return all(runner.with_name(name).is_file() for name in ("tower_agent.py", "tower_desktop.py"))
+
+
+def sibling_module(runner: Path, name: str):
+    """直接編譯變動的原始碼，避免同一秒內換成同大小的檔案時讀到舊 .pyc。"""
+    if not (path := runner.with_name(f"{name}.py")).is_file():
+        return None
+    source = path.read_bytes()
+    if getattr(mod := sys.modules.get(name), "_source", None) != source:
+        mod = types.ModuleType(name)
+        mod.__file__ = str(path)
+        exec(compile(source, str(path), "exec", dont_inherit=True), vars(mod))
+        vars(mod)["_source"], sys.modules[name] = source, mod
+    return mod
 
 
 def desktop_user(runner: Path):
@@ -217,6 +261,52 @@ def desktop_lock(stack: ExitStack, refused: type[Exception], check, *, wait: boo
             time.sleep(1)
     except OSError as e:
         raise refused(f"開不了桌面的鎖：{e}"[:300]) from e
+
+
+def try_lock(lock) -> bool:
+    with suppress(BlockingIOError):
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    return False
+
+
+def group_running(pgid: object) -> bool:
+    if type(pgid) is not int or pgid <= 1:
+        return False
+    try:
+        os.killpg(pgid, 0)
+    except OSError as e:
+        # macOS 對只剩殭屍的程序群組回 EPERM。
+        if e.errno == errno.ESRCH or (sys.platform == "darwin" and e.errno == errno.EPERM):
+            return False
+        raise
+    return True
+
+
+def reap(cur: dict, lock, current, save) -> dict | bool:
+    """委派鎖內核對任務編號、attempt 和租約，確認 delegate 已退出才收同租約遺留的程序群組（current、save 是 tower_agent 的 agent_current、save_current）。
+    tower_agent.nested_busy 收妥後才處理有效或失效租約。手上換了票或群組還沒收妥時回布林值，收妥回當下的票。"""
+    acquired, held = try_lock(lock), current()
+    if not held or any(held.get(k) != cur.get(k) for k in ("id", "attempt", "lease")):
+        return bool(held)
+    owner, pgid = held.get("owner", held.get("chat_owner")), held.get("pgid")
+    if acquired and not group_running(pgid):
+        return held
+    if not (type(owner) is int and owner > 1 and type(pgid) is int and pgid > 1):
+        return True
+    try:
+        exited = os.waitpid(owner, os.WNOHANG)[0] == owner
+    except ChildProcessError:  # run 重開後，delegate 不一定是自己的子程序
+        try:
+            os.kill(owner, 0)
+            return True
+        except OSError as error:
+            exited = isinstance(error, ProcessLookupError)
+    if exited and (latest := current()) and all(latest.get(k) == held.get(k) for k in ("id", "attempt", "lease", "owner", "chat_owner", "pgid")):
+        with suppress(ProcessLookupError):
+            os.killpg(pgid, signal.SIGKILL)
+        save({"owner": None}, held)  # 已送 KILL，後續只等 pgid 消失
+    return True
 
 
 def _tower_home() -> Path:

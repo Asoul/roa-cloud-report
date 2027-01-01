@@ -13,7 +13,7 @@ key：先照舊不帶，雲端環境的 network secret 會在 proxy 補上 X-Inb
 記在 auth，之後直接帶；它也 401（被撤、過期）就再試一次不帶。測試時可用環境變數 CLOUD_INBOX_KEY 自己帶。key 都經 curl 的
 stdin 設定檔送，不進 argv、不寫 log。收件匣網址由 install.sh 寫進 ~/.claude/cloud-inbox/url，
 或用 CLOUD_INBOX_URL 指定。其他環境變數：
-CLOUD_INBOX_PROJECTS（預設 ~/.claude/projects）、CLOUD_INBOX_HOME（狀態與 log，預設 ~/.claude/cloud-inbox）。
+CLOUD_INBOX_PROJECTS（預設 ~/.claude/projects；底下 Tower HQ 測試串的專案目錄一律不送）、CLOUD_INBOX_HOME（狀態與 log，預設 ~/.claude/cloud-inbox）。
 
 加密內容（明文，加密前 gzip）：一行 MAGIC、一行 JSON header（host、sent_at、entries：path、offset、length、
 sha256），後面接各段原始位元組。age 的 STREAM 加密會發現被改或被截斷。
@@ -26,6 +26,7 @@ import hashlib
 import json
 import os
 import random
+import re
 import secrets
 import stat
 import shutil
@@ -43,8 +44,8 @@ import tower_security as security  # noqa: E402
 PUBLIC_KEY = "age1q4twhsqcfmesp4m06n59vtckglqlmt458ntr6a2selw8vd4lhfjs8ts2md"
 MAGIC = b"ROA-CLOUD-INBOX 1\n"
 TYPE = "transcript"  # 收件匣依寫入 key 決定能不能寫這個類型、暫存最多放多少；滿了回 429，offset 不前進，Mini 收走後補送
-HOME = Path(os.environ.get("CLOUD_INBOX_HOME", Path.home() / ".claude/cloud-inbox"))
-PROJECTS = Path(os.environ.get("CLOUD_INBOX_PROJECTS", Path.home() / ".claude/projects"))
+HOME = Path(os.environ.get("CLOUD_INBOX_HOME") or Path.home() / ".claude/cloud-inbox")  # 未設或空字串都用預設，同 tower_agent.REPORT
+PROJECTS = Path(os.environ.get("CLOUD_INBOX_PROJECTS") or Path.home() / ".claude/projects")
 STATE = HOME / "state.json"
 LOG = HOME / "report.log"
 URL_FILE = HOME / "url"  # install.sh 寫入的收件匣網址
@@ -57,6 +58,7 @@ MAX_LINE = 24 * 1024 * 1024  # 比這大的單行收件匣收不下，停在那�
 TIMEOUT = 60
 RETRY_SECONDS = 600  # 收件匣 429 回的 Retry-After；Mini 每 10 分鐘收一次
 RETRY_HOURS = 72  # Mini 停這麼久還沒收就不等了，下一次 hook 再送
+HQ_CHAT = re.compile(r"(?:\A|-)hq-chat-[0-9a-f]{32}\Z")  # HQ 測試串的 Claude 在 TOWER_HOME/agent/hq-chat-<32 hex> 跑，專案目錄名由 cwd 轉成，結尾相同：整個略過，原檔留給同串 --resume
 
 
 class InboxFull(RuntimeError):
@@ -107,12 +109,12 @@ def complete_lines(fh, rel: str, offset: int) -> bytes:
 
 def pending(state: dict) -> Iterator[tuple[str, int, bytes]]:
     """依檔名排序，只從選取的專案目錄與實際開啟的一般檔案讀取。"""
-    if not PROJECTS.is_dir() or PROJECTS.is_symlink():
+    if not PROJECTS.is_dir() or PROJECTS.is_symlink() or any(HQ_CHAT.search(part) for part in PROJECTS.resolve().parts):
         return
     rootfd = os.open(PROJECTS, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         for directory, dirs, names, parentfd in os.fwalk(".", dir_fd=rootfd, follow_symlinks=False):
-            dirs.sort()
+            dirs[:] = sorted(d for d in dirs if not HQ_CHAT.search(d))
             for name in sorted(names):
                 if not name.endswith(".jsonl"):
                     continue

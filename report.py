@@ -11,6 +11,8 @@
                       Codex 雲端：把 SessionStart（背景報到）、Stop（同步報心跳與送）、SessionEnd（背景送）hook 寫進 $CODEX_HOME/hooks.json
                       （預設 ~/.codex），在 config.toml 記下這三支的信任雜湊；hook 指令帶 CLOUD_INBOX_HOME=本檔目錄、CLOUD_INBOX_PROJECTS=$CODEX_HOME/sessions
   report.py stop      Codex 的 Stop hook：先報心跳，再在前景送一次、一律回 0（雲端任務結束後機器可能馬上凍結，背景送會漏最後一輪）
+  report.py grok-start  Grok 雲端（install.sh --grok，環境的 start 開機時跑）：背景開 grok-watch，讀 VM metadata 報到 agent、
+                      一輪進行中每 5 分鐘心跳、一輪結束報 end（README「Grok 開機報到」）
   report.py checkin <install|start|beat|end> [session] [cwd]
                       向 Tower 報到這台機器或這個 session（POST /v1/checkin）：只送平台、機器編號、session、環境名、repo，
                       不送對話內容。install.sh 裝好時報 install；hook 在 SessionStart 報 start、Stop 報 beat、SessionEnd 報 end
@@ -59,7 +61,7 @@ LOG = HOME / "report.log"
 URL_FILE = HOME / "url"  # install.sh 寫入的收件匣網址
 LOCAL_AGE = Path(__file__).resolve().parent / "age"  # 沒 root 裝不了系統 age 時，install.sh 從官方發行包放在本檔旁邊
 PLATFORM = os.environ.get("CLOUD_INBOX_PLATFORM", "")  # 報到時帶；Codex 的 hook 指令帶 codex，其餘是 claude
-PLATFORM = PLATFORM if PLATFORM in ("claude", "codex") else "claude"
+PLATFORM = PLATFORM if PLATFORM in ("claude", "codex", "grok") else "claude"
 AUTH = HOME / "auth"  # "key-file"：這個環境沒有 network secret，改帶報到的 key
 KEY_FILE = Path(os.environ.get("TOWER_HOME") or Path.home() / ".roa-tower") / "key"  # tower.py enroll 換來的（0600）
 URL = (os.environ.get("CLOUD_INBOX_URL") or (URL_FILE.read_text() if URL_FILE.exists() else "")).strip().rstrip("/")
@@ -331,7 +333,7 @@ def repo_of(cwd: str) -> str:
     return m.group(1)[:120] if m else ""
 
 
-def checkin(event: str, session: str = "", cwd: str = "") -> int:
+def checkin(event: str, session: str = "", cwd: str = "", *, env: str | None = None, repo: str | None = None) -> int:
     """POST /v1/checkin：報到這台機器（install）或這個 session（start、beat、end）；帶哪把 key 同 post()，失敗只記 log、回 1。
     install 用一次性的機器編號：setup script 的快照會被很多台 VM 共用，state 的 host 要等各台第一次用到才產生。"""
     HOME.mkdir(parents=True, exist_ok=True)
@@ -343,7 +345,8 @@ def checkin(event: str, session: str = "", cwd: str = "") -> int:
     else:
         machine = init_state()["host"]
     body = {"event": event, "platform": PLATFORM, "machine": machine, "session": session[:100],
-            "env": os.environ.get("CLOUD_INBOX_ENV", "")[:120], "repo": repo_of(cwd or os.getcwd())}
+            "env": (os.environ.get("CLOUD_INBOX_ENV", "") if env is None else env)[:120],
+            "repo": repo_of(cwd or os.getcwd()) if repo is None else repo[:120]}
     error = "沒有可用的 key"
     try:
         key = os.environ.get("CLOUD_INBOX_KEY", "")
@@ -363,6 +366,79 @@ def checkin(event: str, session: str = "", cwd: str = "") -> int:
         error = f"{type(e).__name__}: {e}"
     log(f"checkin {event} 失敗：{error}")
     return 1
+
+
+# Grok Build 雲端（README「Grok 開機報到」）：沒有 SessionStart／SessionEnd hook，環境的 start 在開機時跑 install.sh --grok，
+# 它叫 grok-start 在背景開 grok-watch。VM 的 metadata socket 有 agent id、來源、repo；turn/id 只在一輪進行中才有。
+GROK_SOCKET = os.environ.get("CURSOR_AGENT_SOCKET") or "/run/cursor/api.sock"
+GROK_POLL = 60  # 每分鐘看一次這輪還在不在
+GROK_BEAT = 300  # 一輪進行中每 5 分鐘心跳。我們加的：Mini 的「正在跑」看 SESSION_IDLE_MS，5 分鐘夠細、一天一台最多 288 次寫入
+GROK_HOURS = 7 * 24  # VM 睡著時程序就沒了；保險上限
+GROK_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,99}")
+GROK_TEXT_RE = re.compile(r"[^\x00-\x1f\x7f]{0,300}")
+
+
+def grok_meta(name: str) -> str:
+    """讀 VM metadata 一個值（文件：docs.grok.com cloud-agent/metadata）；讀不到、格式怪的回空字串。"""
+    try:
+        done = subprocess.run(["curl", "-q", "-fsS", "--max-time", "5", "--unix-socket", GROK_SOCKET,
+                               f"http://cursor-agent/v1/meta-data/{name}"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    value = done.stdout.strip() if done.returncode == 0 else ""
+    if value.startswith("{"):  # 文件只給 curl 範例；回 JSON 時取 value 欄
+        try:
+            value = str(json.loads(value).get("value") or "")
+        except (ValueError, AttributeError):
+            value = ""
+    return value if GROK_TEXT_RE.fullmatch(value) else ""
+
+
+def grok_start() -> int:
+    """install.sh --grok 叫的：背景開 grok-watch，自己馬上結束，不拖住 agent 開機。"""
+    HOME.mkdir(parents=True, exist_ok=True)
+    background("grok-watch")
+    return 0
+
+
+def grok_watch(sleep=time.sleep, now=time.time) -> int:
+    """報到這個 Grok agent（start），一輪進行中每 GROK_BEAT 秒心跳（beat），一輪結束報 end、下一輪再 beat。
+    同一台只跑一個（鎖）。讀不到 metadata（沒有 socket）時不分輪，開著就每 GROK_BEAT 秒心跳。"""
+    HOME.mkdir(parents=True, exist_ok=True)
+    with (HOME / "grok-watch.lock").open("w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return 0
+        agent = ""
+        for _ in range(15):  # 剛開機 socket 可能還沒好（文件說重試）
+            agent = grok_meta("agent/id")
+            if agent:
+                break
+            sleep(2)
+        session = agent if GROK_ID_RE.fullmatch(agent) else ""
+        source = grok_meta("agent/source").lower() if session else ""
+        url = grok_meta("workspace/repo-url") if session else ""
+        m = REPO_RE.search(url)
+        repo = m.group(1)[:120] if m else ""
+        env = (source or "grok")[:40]
+        log(f"grok-watch：agent {session or '(讀不到 metadata)'} 來源 {source or '-'} repo {repo or '-'}")
+        checkin("start", session, env=env, repo=repo)
+        last_turn = grok_meta("turn/id") if session else ""
+        running, seen_turn, last = True, bool(last_turn), now()
+        deadline = now() + GROK_HOURS * 3600
+        while now() < deadline:
+            sleep(GROK_POLL)
+            turn = grok_meta("turn/id") if session else ""
+            seen_turn = seen_turn or bool(turn)
+            if turn or not seen_turn:  # 這輪還在，或根本讀不到 turn（不分輪，只心跳）
+                if not running or turn != last_turn or now() - last >= GROK_BEAT:
+                    checkin("beat", session, env=env, repo=repo)
+                    running, last, last_turn = True, now(), turn
+            elif running:
+                checkin("end", session, env=env, repo=repo)
+                running, last_turn = False, ""
+    return 0
 
 
 def hook() -> int:
@@ -508,7 +584,8 @@ def status() -> int:
 
 
 if __name__ == "__main__":
-    commands = {"hook": hook, "send": send, "retry": retry, "status": status, "install": install, "install-codex": install_codex, "stop": stop}
+    commands = {"hook": hook, "send": send, "retry": retry, "status": status, "install": install, "install-codex": install_codex, "stop": stop,
+                "grok-start": grok_start, "grok-watch": grok_watch}
     if len(sys.argv) in (3, 4, 5) and sys.argv[1] == "checkin" and sys.argv[2] in ("install", *CHECKIN_EVENTS.values()):
         sys.exit(checkin(*sys.argv[2:]))
     if len(sys.argv) != 2 or sys.argv[1] not in commands:

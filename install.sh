@@ -2,7 +2,7 @@
 # 在雲端環境裝 Roa Tower 的程式：Setup script 貼一行（installer、report.py、tower.py、tower_agent.py 都由 Tower Worker 發，不從 GitHub 拿）
 #   curl -fsSL <Tower 網址>/install.sh -o ~/roa-install.sh（核對 SHA-256 和貼的那句話一樣）; sh ~/roa-install.sh <Tower 網址> [--no-report | --report-only [--codex]]
 # 裝 age、openssl（Linux 用 apt、Mac 用 Homebrew 的 openssl@3，缺才裝）；下載 tower.py、tower_agent.py、tower_desktop.py、tower_security.py、tower_unpack.py、tower_chat.py、tower_runs.py、release.py 到 ~/.roa-tower/（領任務的循環、agent 任務、發版）；有 Claude Code 時再下載 report.py 到
-# ~/.claude/cloud-inbox/、把 Stop／SessionEnd hook 寫進 ~/.claude/settings.json（回報用量；--no-report 不裝）。兩處都記下網址。
+# ~/.claude/cloud-inbox/、把 SessionStart／Stop／SessionEnd hook 寫進 ~/.claude/settings.json（回報用量；--no-report 不裝）。兩處都記下網址。
 # --report-only：雲端環境的 Install script 用，只裝 age 和回報程式（不裝領任務的程式、bubblewrap），Claude Code 一律裝 hook；
 # 加 --codex 改裝到 $CODEX_HOME/cloud-inbox/（預設 ~/.codex），hook 寫進 $CODEX_HOME/hooks.json。key 由環境變數 CLOUD_INBOX_KEY 帶（README「環境設定只回報」）。
 # 任何一步失敗都只印出來、照樣結束碼 0：setup script 失敗會讓 session 開不起來，回報和派工不能拖垮工作。
@@ -30,7 +30,7 @@ TOWER="$HOME/.roa-tower"
 # 下載的檔要和這裡的 SHA-256 一樣才裝（scripts/pin.py 寫）。這個檔自己的 SHA-256 在 Mini 給的那句話裡，先核對再執行
 PINS='
 release.py 71c7589decd48cb783887504d7d34c6af889f5274014081e3cd2b797d47c021d
-report.py 88f24927591aa453a796bcfe7ac0c85ad2da0a488f69a4c23701eded34500a88
+report.py 9a6aa71149f1fda5613c6834b45e1292bd9b8c6883d2971c60c05e4230239005
 tower.py 77c28b2355fddf978d4f491f1e03d9fe63b01e74782d9199c6b29befee02e387
 tower_agent.py fc9d8e9b841b302601af025116871118cd8d25d685c67c635d94ee98552fa361
 tower_chat.py f6bf9099b06260c7d81d2af14c1554c5e7eec30529c1e943e2539c8348430bf0
@@ -120,7 +120,10 @@ report() {  # 回報器和 hook：Claude Code 寫 ~/.claude/settings.json，--co
   mkdir -p "$DIR" && chmod 700 "$DIR" || return 1
   reporter || return 1
   printf '%s\n' "$URL" > "$DIR/url"
-  if [ -n "$CODEX" ]; then python3 "$DIR/report.py" install-codex; else python3 "$DIR/report.py" install; fi
+  if [ -n "$CODEX" ]; then python3 "$DIR/report.py" install-codex; else python3 "$DIR/report.py" install; fi || return 1
+  # 裝好就向 Tower 報到一次（Mini 的 tower_client.py sessions 馬上看得到這台、來源）。Claude 的環境此時可能還沒有 key，留給 SessionStart
+  if CLOUD_INBOX_HOME="$DIR" CLOUD_INBOX_PLATFORM="${CODEX:+codex}" python3 "$DIR/report.py" checkin install; then echo "roa-tower: 已向 Tower 報到"
+  else echo "roa-tower: 還沒向 Tower 報到（$(tail -n 1 "$DIR/report.log" 2>/dev/null | cut -c1-300)）；session 開始時會再報"; fi
 }
 
 main && echo "roa-tower: 裝好了" || echo "roa-tower: 沒裝完（看上面哪一步失敗）"

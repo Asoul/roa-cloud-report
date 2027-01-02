@@ -4,7 +4,7 @@
 
 - `tower.py`（agent 任務的流程在同目錄的 `tower_agent.py`）：一直「領任務 → 驗 Mini 的簽章 → 做 → 交成果 → 再領」，沒任務就照 Tower 說的秒數等一下再問。任務有五類：`test`（跑測試）、`build`（建置）由程式照規則跑；`code`（寫程式）、`review`（審 PR）、`research`（查資料）交給 agent 做。
 - `release.py`：`tower.py publish`／`send-media`／`replies` 的發版、送影片與收回覆（原始碼與建置好的靜態網站加密送 Mini 審核與部署；介紹影片加密送 Mini 核對後存放）。
-- `report.py`：Claude Code 的 Stop 和 SessionEnd hook，把這台 VM 上 `~/.claude/projects` 的 transcript 新增部分加密後送回（HQ 測試串除外，停用回報照 [START 第 1 節](START.md#installsh-會裝的-hook可以不裝)的順序），供 Mini 統計用量與 Tower 等工作時的空轉次數。一般模式的安裝版背景 `loop` 預設也每 10 分鐘叫它一次。手動送、查進度和回報目錄見 [REPORT 第 3 步](REPORT.md#3-立刻送一次)，送達以紀錄裡的 `sent …` 為準。
+- `report.py`：Claude Code 的 SessionStart、Stop 和 SessionEnd hook（SessionStart 只向 Tower 報到這個 session），把這台 VM 上 `~/.claude/projects` 的 transcript 新增部分加密後送回（HQ 測試串除外，停用回報照 [START 第 1 節](START.md#installsh-會裝的-hook可以不裝)的順序），供 Mini 統計用量與 Tower 等工作時的空轉次數。一般模式的安裝版背景 `loop` 預設也每 10 分鐘叫它一次。手動送、查進度和回報目錄見 [REPORT 第 3 步](REPORT.md#3-立刻送一次)，送達以紀錄裡的 `sent …` 為準。
 
 成果、提問、回報都加密給 Mini 的公鑰，快照加密給能領那張任務的服務公鑰，Tower 看不到明文；沒有 key 的請求會被拒絕。
 
@@ -31,9 +31,9 @@
   sh ~/roa-install.sh <Tower 網址>
   ```
 
-  Tower 部署時打包 installer 和程式，內容和這裡相同。安裝時都從 Tower 下載，這個 repo 的改動不影響已設好的環境。安裝、換檔和停用既有回報的順序見 [START 第 1 節](START.md#1-安裝一次)。`report.py install` 在 `~/.claude/settings.json` 加入 Stop／SessionEnd hook。檔案不存在就建立，已有設定則以原子替換更新，保留有效的符號連結。若連結失效、原檔讀取或解析失敗，或最外層不是 JSON 物件，指令會保留原檔並回傳 1。外層的 `install.sh` 安裝失敗時會印出原因，結束碼仍為 0，讓 session 能照常啟動。
+  Tower 部署時打包 installer 和程式，內容和這裡相同。安裝時都從 Tower 下載，這個 repo 的改動不影響已設好的環境。安裝、換檔和停用既有回報的順序見 [START 第 1 節](START.md#1-安裝一次)。`report.py install` 在 `~/.claude/settings.json` 加入 SessionStart／Stop／SessionEnd hook。檔案不存在就建立，已有設定則以原子替換更新，保留有效的符號連結。若連結失效、原檔讀取或解析失敗，或最外層不是 JSON 物件，指令會保留原檔並回傳 1。外層的 `install.sh` 安裝失敗時會印出原因，結束碼仍為 0，讓 session 能照常啟動。
 
-  只記用量的雲端環境在 Install script 用 `sh -s -- <Tower 網址> --report-only`：只裝 `age`、`report.py`、`tower_security.py` 和 hook，不裝領任務的程式與 bubblewrap。Codex 再加 `--codex`，裝到 `$CODEX_HOME/cloud-inbox/`（預設 `~/.codex`），由 `report.py install-codex` 在 `$CODEX_HOME/hooks.json` 加 `Stop`（前景送一次，`report.py stop`，失敗也回 0）和 `SessionEnd`（背景送）。兩支 hook 的信任雜湊寫進同目錄 `config.toml` 的 `[hooks.state]`，讀的是 `$CODEX_HOME/sessions` 底下的 rollout。key 由環境設定的環境變數 `CLOUD_INBOX_KEY`、`TOWER_KEY_ORIGIN` 帶入，只能寫對話紀錄；`tower.py` 與工具下載不讀 `CLOUD_INBOX_KEY`，不影響同環境的報到領單。
+  只記用量的雲端環境在 Install script 用 `sh -s -- <Tower 網址> --report-only`：只裝 `age`、`report.py`、`tower_security.py` 和 hook，不裝領任務的程式與 bubblewrap。Codex 再加 `--codex`，裝到 `$CODEX_HOME/cloud-inbox/`（預設 `~/.codex`），由 `report.py install-codex` 在 `$CODEX_HOME/hooks.json` 加 `SessionStart`（背景報到）、`Stop`（報心跳後前景送一次，`report.py stop`，失敗也回 0）和 `SessionEnd`（背景送）。三支 hook 的信任雜湊寫進同目錄 `config.toml` 的 `[hooks.state]`，讀的是 `$CODEX_HOME/sessions` 底下的 rollout。key 由環境設定的環境變數 `CLOUD_INBOX_KEY`、`TOWER_KEY_ORIGIN` 帶入，只能寫對話紀錄；`tower.py` 與工具下載不讀 `CLOUD_INBOX_KEY`，不影響同環境的報到領單。裝好時 `report.py checkin install` 向 Tower 報到一次，之後 SessionStart、每輪 Stop、SessionEnd 各報一次 session 的開始、心跳、結束（`POST /v1/checkin`）：只送平台、隨機機器編號、session id、選填的環境名 `CLOUD_INBOX_ENV`、cwd 的 repo（只留 owner/name），不送對話內容。失敗只記在 `report.log`。
 
 沒有 network secret 的服務可將 key 放在 `TOWER_KEY`、網址放在 `TOWER_URL`，並將 `TOWER_KEY_ORIGIN` 固定為發 key 的 HTTPS 站。從 Tower 下載同版的 `tower.py`、`tower_security.py` 和 `tower_unpack.py` 到同一目錄後執行 `python3 tower.py loop`。`run`、`done`、`child-token`、`report-token` 還需要 `tower_agent.py`。在一次性 Mac 上用自建帳號跑原生任務、重置帳號或復原還需要 `tower_agent.py` 和 `tower_desktop.py`。`publish`、`send-media`、`replies` 還需要 `release.py`。要領指定自家模型或 effort 的票還需要 `tower_runs.py`（見[協定摘要](#協定摘要)）。測試站的 HQ 雲端串還需要 `tower_runs.py` 和 `tower_chat.py`。這些模組都要和 `tower.py` 同版、放在同一目錄。`install.sh` 和自動更新會核對雜湊，手動下載時要自己確認版本。缺檔時原生票放回重派、有復原記號時的復原與停單、停單後的「維運恢復領單」都在[任務隔離](#任務隔離)，背景 `loop` 自動補回 `tower_desktop.py` 的條件見[安裝說明](START.md#installsh-會裝的-hook可以不裝)。要發版或送影片時，先移除環境變數裡的固定 key，改用 [START.md 第 4 節](START.md#4-發版有人說發版時) 的專案報到 key。
 

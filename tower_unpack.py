@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import errno, fcntl, hashlib, json, os, re, shutil, stat, subprocess, tarfile, tempfile, time, zipfile
 from contextlib import suppress
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
 UNPACK_BYTES, UNPACK_FILES, PATH_BYTES = 4 << 30, 200_000, 1024  # 一張票的快照合計一份額度，工具清單另一份
 DISK_FREE = 1 << 30  # 磁碟剩不到這麼多就不開工，做到一半也停
@@ -156,32 +156,6 @@ def snapshot(archive: Path, dest: Path, budget: Budget, refused: type[Exception]
             tar.extractall(dest)
     except tarfile.TarError as e:
         raise refused(f"快照不安全、損毀或太大：{e}") from e
-
-
-def _in_usr(name: str) -> str:
-    """deb 裡的路徑換成 usr/ 底下的（/bin、/lib 這類在 Ubuntu 是連到 /usr 的連結）；/etc、/var 沙盒看不到，回空字串不解。"""
-    parts = PurePosixPath(name).parts
-    parts = ("usr", *parts) if parts[:1] in (("bin",), ("sbin",), ("lib",), ("lib64",)) else parts
-    return "/".join(parts) if parts[:1] == ("usr",) and ".." not in parts else ""
-
-
-def deb(path: Path, root: Path, budget: Budget) -> None:
-    """只取出檔案放到 root/usr，不跑套件的安裝程式，不碰主機。"""
-    def keep(member: tarfile.TarInfo, dest: str) -> tarfile.TarInfo | None:
-        if not (name := _in_usr(member.name)) or member.isdev():
-            return None
-        budget.take(name, member.size)
-        return tarfile.tar_filter(member.replace(name=name, linkname=_in_usr(member.linkname) if member.islnk() else member.linkname, deep=False), dest)
-
-    root.mkdir(exist_ok=True)
-    with subprocess.Popen(["/usr/bin/dpkg-deb", "--fsys-tarfile", str(path)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
-        assert proc.stdout
-        with tarfile.open(fileobj=proc.stdout, mode="r|") as tar:
-            tar.extractall(root, filter=keep)
-        while proc.stdout.read(1 << 16):  # 結尾的補零讀完，dpkg-deb 才會正常結束
-            pass
-    if proc.returncode:
-        raise OSError(f"dpkg-deb 解不開 {path.name}（結束碼 {proc.returncode}）")
 
 
 FONT_CACHE = "/tmp/fontconfig"  # shared-tmp: ok bwrap 每次新開的 tmpfs

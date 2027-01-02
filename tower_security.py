@@ -602,7 +602,7 @@ def is_native_workspace(work: Path) -> bool:
 
 TOOLS_MOUNT = "/opt/roa-tools"  # body.tools 在沙盒裡的位置（唯讀）；python、go、node 的 bin 排在 PATH 最前面
 TOOL_HOSTS = {"python": {"github.com"}, "wheel": {"files.pythonhosted.org"}, "go": {"proxy.golang.org"}, "node": {"nodejs.org"},
-              "gomod": {"proxy.golang.org"}, "npm": {"registry.npmjs.org"}, "chromium": {"storage.googleapis.com"}, "deb": {"archive.ubuntu.com", "security.ubuntu.com"}}
+              "gomod": {"proxy.golang.org"}, "npm": {"registry.npmjs.org"}, "chromium": {"storage.googleapis.com"}}
 # GOPROXY 的大寫字母編成 ! 加小寫字母，模組各段與版本都不能以點開頭。
 GOMOD_URL = re.compile(r"https://proxy\.golang\.org/(?:(?!\.)(?:[a-z0-9~_.-]|![a-z])+/)+@v/(?!\.)(?:[a-z0-9~_.+-]|![a-z])+\.(?:zip|mod)")
 # npm：package-lock.json 列的套件 tgz，照 npm 快取的內容定址格式放 <工具目錄>/npm/sha512/xx/yy/<其餘>，沙盒裡 npm ci 離線取用、照 lock 的 integrity 再驗一次
@@ -800,14 +800,6 @@ def _fetch_all(ordered: list[dict], work: Path, files: Path, check, tower_home: 
             budget -= sum(pool.map(lambda pair: _fetch_cached(pair[0], pair[1], files, limit, check), batch))
 
 
-def _debs_over_usr(tools: Path) -> list[str]:
-    """deb 解在工具目錄，不裝進主機：在這道指令自己的 mount namespace 把它唯讀疊在 /usr 上，再開沙盒。指令結束就消失，主機和別的指令看不到。"""
-    if re.search(r"[:,\\]", lower := str((tools / "debs/usr").resolve())):  # overlay 選項的分隔字元
-        raise OSError("工具目錄的路徑不能疊到 /usr")
-    return ["/usr/bin/unshare", *([] if os.geteuid() == 0 else ["--map-root-user"]), "--mount", "--propagation", "private", "/bin/sh", "-c",
-            '/usr/bin/mount -t overlay overlay -o "ro,lowerdir=$1:/usr" /usr && shift && exec "$@"', "sh", lower]
-
-
 def prepare_tools(tower_home: Path, tools, check=lambda: None) -> Path:
     """回傳沙盒唯讀的工具目錄。格式錯誤丟 ValueError，準備失敗丟 OSError。check 是任務的租約檢查：失效就照它丟的例外停手，暫存照常清。"""
     import tower_unpack  # report.py 旁邊那份 tower_security.py 沒有這支；tower.py 啟動時就載入了
@@ -863,15 +855,6 @@ def prepare_tools(tower_home: Path, tools, check=lambda: None) -> Path:
                         _place_package(got, tree, item)
                     elif item["kind"] == "chromium":
                         tower_unpack.chromium(got, tree, item["revision"])
-                    else:
-                        check()
-                        tower_unpack.deb(got, tree / "debs", budget)
-                        got.unlink()
-                if (tree / "debs/usr").is_dir():
-                    check()
-                    probe = subprocess.run([*_debs_over_usr(tree), "/usr/bin/true"], capture_output=True, text=True, timeout=60)
-                    if probe.returncode:
-                        raise OSError(f"這台疊不上 deb 的唯讀 /usr：{probe.stderr.strip()[-200:]}")
                 tree.rename(dest)
         except (tarfile.TarError, zipfile.BadZipFile, EOFError, subprocess.SubprocessError, ValueError) as e:
             raise OSError(f"工具準備失敗（{type(e).__name__}）") from e
@@ -938,8 +921,7 @@ def job_command(tower_home: Path, repo: Path, argv: list[str], extra: dict, tool
             flags += ["--bind", str(path), str(path)]
         if tools is not None:
             flags += ["--ro-bind", str(tools.resolve()), TOOLS_MOUNT]
-        over = _debs_over_usr(tools) if tools is not None and (tools / "debs/usr").is_dir() else []
-        return [*over, *flags, "--chdir", str(repo.resolve()), "--", *command], outer
+        return [*flags, "--chdir", str(repo.resolve()), "--", *command], outer
     if sys.platform == "darwin" and os.access("/usr/bin/sandbox-exec", os.X_OK):
         # Allow-listed filesystem and default-deny IPC. XPC/launch services outside the
         # sandbox must not run task code on its behalf using the broker's identity.

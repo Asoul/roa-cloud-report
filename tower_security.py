@@ -678,7 +678,7 @@ def _tool_mirror(tower_home: Path) -> tuple[str, str] | None:
     if not raw:
         return None
     origin = https_origin(raw)
-    env_key = next((os.environ[k] for k in ("TOWER_KEY", "CLOUD_INBOX_KEY") if os.environ.get(k)), "")
+    env_key = os.environ.get("TOWER_KEY", "")
     return origin, static_key(env_key, origin) if env_key else file_key(tower_home / "key", origin) if (tower_home / "key").exists() else ""
 
 

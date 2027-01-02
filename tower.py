@@ -57,7 +57,7 @@ PLATFORM = os.environ.get("TOWER_PLATFORM") or ("macos" if sys.platform == "darw
 SIM_DEVICE = "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro"  # 同 Mini（omni Spec/ios-apps.md「模擬器」）
 HOME = Path(os.environ.get("TOWER_HOME") or Path.home() / ".roa-tower")
 URL = (os.environ.get("TOWER_URL") or next((p.read_text() for p in (HOME / "url", Path.home() / ".claude/cloud-inbox/url") if p.exists()), "")).strip().rstrip("/")
-KEY_ENV = ("TOWER_KEY", "CLOUD_INBOX_KEY")
+KEY_ENV = ("TOWER_KEY",)  # 不讀 CLOUD_INBOX_KEY（只回報 key 放環境變數欄，避免蓋過 ~/.roa-tower/key）
 STATUS, LOG, SEEN = (HOME / name for name in ("status.json", "tower.log", "seen.json"))
 KEY_FILE, ENROLLED = HOME / "key", HOME / "enroll.json"
 SNAPSHOT_KEY = HOME / "snapshot.key"  # 這台自己的 age 私鑰：Mini 把快照加密給它的公鑰（領任務時帶上），只在這台

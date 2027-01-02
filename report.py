@@ -7,6 +7,10 @@
   report.py retry     send 遇到 429 時在背景啟動，每 10 到 15 分鐘補送，送完、移除程式或到達 RETRY_HOURS 就結束
   report.py status    印出每個檔送到哪裡、最近的紀錄
   report.py install   把 hook 寫進 ~/.claude/settings.json（install.sh 會叫）
+  report.py install-codex
+                      Codex 雲端：把 Stop（同步送）、SessionEnd（背景送）hook 寫進 $CODEX_HOME/hooks.json（預設 ~/.codex），
+                      在 config.toml 記下這兩支的信任雜湊；hook 指令帶 CLOUD_INBOX_HOME=本檔目錄、CLOUD_INBOX_PROJECTS=$CODEX_HOME/sessions
+  report.py stop      Codex 的 Stop hook：在前景送一次、一律回 0（雲端任務結束後機器可能馬上凍結，背景送會漏最後一輪）
 
 key：先照舊不帶，雲端環境的 network secret 會在 proxy 補上 X-Inbox-Key。回 401（這個環境沒設 network secret）
 而且有報到換來的 key（~/.roa-tower/key，tower.py enroll 寫的；權限要是 600、自己的檔且同一個 https Tower 才用）就改帶它重送，
@@ -286,40 +290,123 @@ def hook() -> int:
     return 0
 
 
-def install() -> int:
-    settings_path = Path.home() / ".claude/settings.json"
+def read_settings(path: Path) -> dict | None:
+    """讀 JSON 物件設定檔；不存在是空的，壞掉或連結失效印出原因並回 None（不改原檔）。"""
     try:
-        settings = json.loads(settings_path.read_text())
+        settings = json.loads(path.read_text())
         if not isinstance(settings, dict):
             raise ValueError("最外層必須是 JSON 物件")
+        return settings
     except FileNotFoundError:
-        if settings_path.is_symlink():
-            print(f"設定檔連結失效，未修改 {settings_path}", file=sys.stderr)
-            return 1
-        settings = {}
+        if path.is_symlink():
+            print(f"設定檔連結失效，未修改 {path}", file=sys.stderr)
+            return None
+        return {}
     except (OSError, ValueError) as e:
-        print(f"無法讀取設定檔，未修改 {settings_path}（{e}）", file=sys.stderr)
+        print(f"無法讀取設定檔，未修改 {path}（{e}）", file=sys.stderr)
+        return None
+
+
+def write_atomic(path: Path, text: str) -> bool:
+    """寫到連結指向的檔（保留 symlink），先寫暫存再換。"""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        target = path.resolve()
+        staged = tempfile.NamedTemporaryFile(mode="w", dir=target.parent, delete=False)
+        try:
+            with staged:
+                staged.write(text)
+            os.replace(staged.name, target)
+        finally:
+            Path(staged.name).unlink(missing_ok=True)
+        return True
+    except OSError as e:
+        print(f"無法寫入設定檔 {path}（{e}）", file=sys.stderr)
+        return False
+
+
+def add_hook(hooks: dict, event: str, command: str, timeout: int) -> int:
+    """同一指令已在就沿用，沒有就加在最後；回傳它是這個事件的第幾組（Codex 的信任紀錄用組號）。"""
+    groups = hooks.setdefault(event, [])
+    for i, group in enumerate(groups):
+        if any(h.get("command") == command for h in group.get("hooks", [])):
+            return i
+    groups.append({"hooks": [{"type": "command", "command": command, "timeout": timeout}]})
+    return len(groups) - 1
+
+
+def install() -> int:
+    settings_path = Path.home() / ".claude/settings.json"
+    settings = read_settings(settings_path)
+    if settings is None:
         return 1
     command = f"{sys.executable} {Path(__file__).resolve()} hook"
     hooks = settings.setdefault("hooks", {})
     for event in ("Stop", "SessionEnd"):
-        groups = hooks.setdefault(event, [])
-        if not any(h.get("command") == command for g in groups for h in g.get("hooks", [])):
-            groups.append({"hooks": [{"type": "command", "command": command, "timeout": 10}]})
-    try:
-        settings_path.parent.mkdir(parents=True, exist_ok=True)
-        target = settings_path.resolve()
-        staged = tempfile.NamedTemporaryFile(mode="w", dir=target.parent, delete=False)
-        try:
-            with staged:
-                staged.write(json.dumps(settings, indent=2) + "\n")
-            os.replace(staged.name, target)
-        finally:
-            Path(staged.name).unlink(missing_ok=True)
-    except OSError as e:
-        print(f"無法寫入設定檔 {settings_path}（{e}）", file=sys.stderr)
+        add_hook(hooks, event, command, 10)
+    if not write_atomic(settings_path, json.dumps(settings, indent=2) + "\n"):
         return 1
     print(f"hook 已寫入 {settings_path}")
+    return 0
+
+
+CODEX_HOOKS = (("Stop", "stop", "stop", 120), ("SessionEnd", "session_end", "hook", 3))  # 事件、信任紀錄的事件名、report.py 指令、timeout（SessionEnd 上限 3 秒）
+
+
+def codex_trust(event: str, command: str, timeout: int) -> str:
+    """Codex 的 hook 信任雜湊：宣告轉成 key 排序的緊密 JSON 再算 SHA-256（指令或 timeout 改了就要重記）。"""
+    spec = {"event_name": event, "hooks": [{"async": False, "command": command, "timeout": timeout, "type": "command"}]}
+    return "sha256:" + hashlib.sha256(json.dumps(spec, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def install_codex() -> int:
+    import shlex
+
+    codex = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    hooks_path, config_path = codex / "hooks.json", codex / "config.toml"
+    settings = read_settings(hooks_path)
+    if settings is None:
+        return 1
+    here = Path(__file__).resolve()
+    prefix = (f"CLOUD_INBOX_HOME={shlex.quote(str(here.parent))} CLOUD_INBOX_PROJECTS={shlex.quote(str(codex / 'sessions'))} "
+              f"{shlex.quote(sys.executable)} {shlex.quote(str(here))}")
+    hooks = settings.setdefault("hooks", {})
+    trust = []
+    for event, name, action, timeout in CODEX_HOOKS:
+        command = f"{prefix} {action}"
+        group = add_hook(hooks, event, command, timeout)
+        trust.append((f"{hooks_path.resolve()}:{name}:{group}:0", codex_trust(name, command, timeout)))
+    try:
+        config = config_path.read_text()
+    except FileNotFoundError:
+        config = ""
+    except OSError as e:
+        print(f"無法讀取 {config_path}（{e}）", file=sys.stderr)
+        return 1
+    for key, digest in trust:
+        header = f'[hooks.state."{key}"]'
+        kept, skip = [], False
+        for row in config.splitlines():
+            if row.strip() == header:
+                skip = True
+                continue
+            if skip and row.lstrip().startswith("["):
+                skip = False
+            if not skip:
+                kept.append(row)
+        config = "\n".join(kept).rstrip("\n") + ("\n\n" if kept else "") + f'{header}\ntrusted_hash = "{digest}"\n'
+    if not write_atomic(hooks_path, json.dumps(settings, indent=2) + "\n") or not write_atomic(config_path, config):
+        return 1
+    print(f"Codex hook 已寫入 {hooks_path}，信任紀錄寫入 {config_path}")
+    return 0
+
+
+def stop() -> int:
+    """Codex 的 Stop hook：前景送完再讓任務結束；失敗只記 log，不擋 Codex。"""
+    try:
+        send()
+    except Exception as e:  # noqa: BLE001 - hook 不能讓任務失敗
+        log(f"stop：{type(e).__name__}: {e}")
     return 0
 
 
@@ -332,7 +419,7 @@ def status() -> int:
 
 
 if __name__ == "__main__":
-    commands = {"hook": hook, "send": send, "retry": retry, "status": status, "install": install}
+    commands = {"hook": hook, "send": send, "retry": retry, "status": status, "install": install, "install-codex": install_codex, "stop": stop}
     if len(sys.argv) != 2 or sys.argv[1] not in commands:
         sys.exit(__doc__)
     sys.exit(commands[sys.argv[1]]())

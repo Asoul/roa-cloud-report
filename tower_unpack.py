@@ -276,6 +276,62 @@ def chromium(path: Path, tree: Path, revision: str) -> None:
     (root / "fonts.conf").write_text(FONTS_CONF)
 
 
+IDLE_MIN, IDLE_MAX = 300.0, 600.0
+
+
+class IdleWatch:
+    """無進度偵測：out_log 大小與 work 目錄檔案寫入都靜默超過 idle_s 秒時回傳原因字串。"""
+
+    def __init__(self, work: Path, out_log: Path, timeout: float, explicit=None):
+        self.work, self.out_log = work, out_log
+        if isinstance(explicit, (int, float)) and not isinstance(explicit, bool) and explicit >= 0:
+            self.idle = min(float(timeout), float(explicit)) if explicit > 0 else 0.0
+        elif timeout <= IDLE_MIN:
+            self.idle = 0.0
+        else:
+            self.idle = min(float(timeout), min(IDLE_MAX, max(IDLE_MIN, round(float(timeout) / 3.0))))
+        self.size = -1
+        self.active_at = time.monotonic()
+
+    def _recent_write(self, since: float) -> float | None:
+        stack = [str(self.work)]
+        out_name = str(self.out_log)
+        while stack:
+            try:
+                with os.scandir(stack.pop()) as entries:
+                    for entry in entries:
+                        if entry.name in (".git", "node_modules") or entry.path == out_name:
+                            continue
+                        with suppress(OSError):
+                            info = entry.stat(follow_symlinks=False)
+                            if info.st_mtime > since:
+                                return info.st_mtime
+                            if stat.S_ISDIR(info.st_mode):
+                                stack.append(entry.path)
+            except OSError:
+                continue
+        return None
+
+    def check(self) -> str:
+        if self.idle <= 0:
+            return ""
+        now = time.monotonic()
+        try:
+            size = self.out_log.stat().st_size
+        except OSError:
+            size = 0
+        if size != self.size:
+            self.size, self.active_at = size, now
+            return ""
+        if now - self.active_at < self.idle:
+            return ""
+        wrote = self._recent_write(time.time() - self.idle)
+        if wrote is not None:
+            self.active_at = max(self.active_at, now - max(0.0, time.time() - wrote))
+            return ""
+        return f"無進度超過 {self.idle:g} 秒"
+
+
 def upload_result_parts(payload: bytes, size: int, *, seal, put, check_lease, refused: type[Exception]) -> dict:
     """Seal once per part and retry with the same ciphertext while the lease is held."""
     pieces = []

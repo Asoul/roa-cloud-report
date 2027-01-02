@@ -414,15 +414,15 @@ def run_ci_test(task_id: str, lease: str, body: dict, attempt: int, lease_second
                     with out_log.open("wb") as fh:
                         check_lease()
                         procs.append(subprocess.Popen(cmd, cwd=repo_dir, env=outer_env, stdin=subprocess.DEVNULL, stdout=fh, stderr=subprocess.STDOUT, start_new_session=True))
-                        ends, code, full = time.monotonic() + timeout, None, ""
-                        while code is None and not (beat.lost or full) and (left := min(ends, beat.until) - time.monotonic()) > 0:
+                        ends, code, full, stalled, idle = time.monotonic() + timeout, None, "", "", unpack.IdleWatch(work, out_log, timeout, body.get("idle_timeout"))
+                        while code is None and not (beat.lost or full or stalled) and (left := min(ends, beat.until) - time.monotonic()) > 0:
                             with suppress(subprocess.TimeoutExpired):
                                 code = procs[0].wait(timeout=min(left, DISK_SECONDS))
-                            full = unpack.overflow(work, out_log)
+                            full, stalled = unpack.overflow(work, out_log), idle.check()
                         if code is None:  # 任務逾時、最後確認的租期用完（續租只逾時或回 5xx 不會叫 on_lost），或建立程序時就失去保護（on_lost 當時還看不到它）：收掉程序群組
-                            beat.lost = beat.lost or ("" if full or time.monotonic() >= ends else "續租沒成功，過了截止時間")  # 因租期用完而停就記住，免得 kill 途中晚到的 200 把這張交成 timeout
+                            beat.lost = beat.lost or ("" if full or stalled or time.monotonic() >= ends else "續租沒成功，過了截止時間")  # 因租期用完而停就記住，免得 kill 途中晚到的 200 把這張交成 timeout
                             kill()
-                        fh.write(f"\n[tower] 停掉任務：{full}\n".encode() if full else b"")
+                        fh.write(f"\n[tower] 停掉任務：{full or stalled}\n".encode() if (full or stalled) else b"")
                         code, status = procs[0].wait(), "failed" if full else "timeout" if code is None else "failed" if code else "passed"
             finally:
                 if job_user:  # 指令自己結束也收：留在背景的程序不帶到下一張

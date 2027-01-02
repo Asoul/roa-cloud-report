@@ -30,6 +30,7 @@ sha256），後面接各段原始位元組。age 的 STREAM 加密會發現被�
 """
 from __future__ import annotations
 
+import base64
 import fcntl
 import gzip
 import hashlib
@@ -400,6 +401,29 @@ def grok_meta(name: str) -> str:
     return value if GROK_TEXT_RE.fullmatch(value) else ""
 
 
+GROK_HOOKS_RE = re.compile(r"Last installed by agent (bc-[0-9a-f-]{36})\b")
+
+
+def grok_agent() -> tuple[str, str, str]:
+    """(agent id, 來源, repo owner/name)。Linux 讀 metadata socket。macOS 沒有 socket（2027-01-02 實測 /run 不存在），
+    改讀 Grok 在 agent 開始工作時裝 git hook 寫的 ~/.cursor/agent-hooks/<repo 路徑的 base64>/README.md；沒 repo 的 session 沒有。"""
+    agent = grok_meta("agent/id")
+    if agent:
+        m = REPO_RE.search(grok_meta("workspace/repo-url"))
+        return agent, grok_meta("agent/source").lower(), m.group(1)[:120] if m else ""
+    best = (0.0, "", "")
+    for readme in (Path.home() / ".cursor/agent-hooks").glob("*/README.md"):
+        name = readme.parent.name.replace("-", "+").replace("_", "/")
+        try:
+            m = GROK_HOOKS_RE.search(readme.read_text(errors="replace")[:8000])
+            when, path = readme.stat().st_mtime, base64.b64decode(name + "=" * (-len(name) % 4)).decode()
+        except (OSError, ValueError):
+            continue
+        if m and when > best[0]:
+            best = (when, m.group(1), path)
+    return best[1], "", repo_of(best[2]) if best[2].startswith("/") else ""
+
+
 def grok_start() -> int:
     """install.sh --grok 叫的：背景開 grok-watch，自己馬上結束，不拖住 agent 開機。"""
     HOME.mkdir(parents=True, exist_ok=True)
@@ -409,26 +433,22 @@ def grok_start() -> int:
 
 def grok_watch(sleep=time.sleep, now=time.time) -> int:
     """報到這個 Grok agent（start），一輪進行中每 GROK_BEAT 秒心跳（beat），一輪結束報 end、下一輪再 beat。
-    同一台只跑一個（鎖）。讀不到 metadata（沒有 socket）時不分輪，開著就每 GROK_BEAT 秒心跳。"""
+    同一台只跑一個（鎖）。讀不到 turn/id（macOS 沒有 metadata socket）時不分輪，開著就每 GROK_BEAT 秒心跳；結束由 Mini 輪詢報。"""
     HOME.mkdir(parents=True, exist_ok=True)
     with (HOME / "grok-watch.lock").open("w") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return 0
-        agent = ""
-        for _ in range(15):  # 剛開機 socket 可能還沒好（文件說重試）
-            agent = grok_meta("agent/id")
+        agent, source, repo = "", "", ""
+        for _ in range(36):  # socket 剛開機可能還沒好（文件說重試）；macOS 的 hook 說明檔在 agent 開始工作才寫，最多等 3 分鐘
+            agent, source, repo = grok_agent()
             if agent:
                 break
-            sleep(2)
+            sleep(5)
         session = agent if GROK_ID_RE.fullmatch(agent) else ""
-        source = grok_meta("agent/source").lower() if session else ""
-        url = grok_meta("workspace/repo-url") if session else ""
-        m = REPO_RE.search(url)
-        repo = m.group(1)[:120] if m else ""
         env = (source or "grok")[:40]
-        log(f"grok-watch：agent {session or '(讀不到 metadata)'} 來源 {source or '-'} repo {repo or '-'}")
+        log(f"grok-watch：agent {session or '(找不到 id)'} 來源 {source or '-'} repo {repo or '-'}")
         checkin("start", session, env=env, repo=repo)
         last_turn = grok_meta("turn/id") if session else ""
         running, seen_turn, last = True, bool(last_turn), now()

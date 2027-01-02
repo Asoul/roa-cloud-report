@@ -4,7 +4,7 @@
 # 裝 age、openssl（Linux 用 apt、Mac 用 Homebrew 的 openssl@3，缺才裝）；下載 tower.py、tower_agent.py、tower_desktop.py、tower_security.py、tower_unpack.py、tower_chat.py、tower_runs.py、release.py 到 ~/.roa-tower/（領任務的循環、agent 任務、發版）；有 Claude Code 時再下載 report.py 到
 # ~/.claude/cloud-inbox/、把 SessionStart／Stop／SessionEnd hook 寫進 ~/.claude/settings.json（回報用量；--no-report 不裝）。兩處都記下網址。
 # --report-only：雲端環境的 Install script 用，只裝 age 和回報程式（不裝領任務的程式、bubblewrap），Claude Code 一律裝 hook；
-# 加 --codex 改裝到 $CODEX_HOME/cloud-inbox/（預設 ~/.codex），hook 寫進 $CODEX_HOME/hooks.json。key 由環境變數 CLOUD_INBOX_KEY 帶（README「環境設定只回報」）。
+# 加 --codex 改裝到 ~/.local/share/roa-cloud-inbox/（Codex 雲端的 ~/.codex 唯讀），每個指令的報到寫進 ~/.profile。key 由環境變數 CLOUD_INBOX_KEY 帶（README「環境設定只回報」）。
 # --grok：Grok Build 雲端環境的 start 用（開機報到，README「Grok 開機報到」）：只裝 report.py 到 ~/.roa-grok/，背景跑 grok-watch；
 # key 由環境變數 CLOUD_INBOX_KEY 帶（Grok 個人 secret），不裝 age、hook、領任務的程式。
 # 任何一步失敗都只印出來、照樣結束碼 0：setup script 失敗會讓 session 開不起來，回報和派工不能拖垮工作。
@@ -28,14 +28,14 @@ done
 case "${URL#https://}" in ?*/test) NO_REPORT=--no-report ;; esac
 BASE="${CLOUD_INBOX_BASE:-$URL}"
 DIR="$HOME/.claude/cloud-inbox"
-[ -z "$CODEX" ] || DIR="${CODEX_HOME:-$HOME/.codex}/cloud-inbox"
+[ -z "$CODEX" ] || DIR="$HOME/.local/share/roa-cloud-inbox"
 [ -z "$GROK" ] || DIR="$HOME/.roa-grok"
 TOWER="$HOME/.roa-tower"
 
 # 下載的檔要和這裡的 SHA-256 一樣才裝（scripts/pin.py 寫）。這個檔自己的 SHA-256 在 Mini 給的那句話裡，先核對再執行
 PINS='
 release.py 71c7589decd48cb783887504d7d34c6af889f5274014081e3cd2b797d47c021d
-report.py a75a39e6f58c3d306d49392032176d6d6dc13021c6fb4c2c875e9fa5a664e63e
+report.py 738d7f972d6313b6df363a1dbb55b50470c3fa3651fec01a92a88298218c6ce5
 tower.py 77c28b2355fddf978d4f491f1e03d9fe63b01e74782d9199c6b29befee02e387
 tower_agent.py fc9d8e9b841b302601af025116871118cd8d25d685c67c635d94ee98552fa361
 tower_chat.py f6bf9099b06260c7d81d2af14c1554c5e7eec30529c1e943e2539c8348430bf0
@@ -45,7 +45,7 @@ tower_security.py a9b2bf82c4626d53af513c13324349dbbc84f804b4f4a301dea5bfd555265a
 tower_unpack.py 3530de4baf1005596157846779cabcd2a412ff2efc5f002d71f9c9dbd5f1c71f
 '
 
-# 只回報、又沒 root 裝不了 age 時（Codex 雲端容器是 uid 1000、沒有 sudo）從官方發行包裝；雜湊是 GitHub release 的 digest，Mini 下載核對過
+# 只回報、又沒 root 裝不了 age 時從官方發行包裝；雜湊是 GitHub release 的 digest，Mini 下載核對過
 AGE_VERSION=v1.4.0
 AGE_PINS='
 amd64 63d2f666efd5456eff86c956449ecb322f2b6eb6c5a5af4714ebb318650867cd
@@ -88,7 +88,13 @@ reporter() (  # 回報器用自己核對過的暫存檔，不從可能已換版�
   fetch tower_security.py "$new/tower_security.py" && fetch report.py "$new/report.py" && swap "$DIR" tower_security.py report.py
 )
 
-age_local() (  # 沒 root、沒 sudo 的 Linux（Codex 雲端容器）：從 GitHub 官方發行包裝到回報程式旁邊，雜湊和這裡釘的（release 的 digest）一樣才用
+apt_get() {  # apt_get <套件…>：root 直接裝，不是 root 用 sudo -n
+  SUDO=""
+  [ "$(id -u)" = 0 ] || SUDO="sudo -n"
+  $SUDO apt-get update -qq >/dev/null 2>&1 && $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$@" >/dev/null
+}
+
+age_local() (  # 沒 root、沒 sudo 的 Linux：從 GitHub 官方發行包裝到回報程式旁邊，雜湊和這裡釘的（release 的 digest）一樣才用
   case "$(uname -m)" in x86_64|amd64) arch=amd64 ;; aarch64|arm64) arch=arm64 ;; *) echo "roa-tower: 不認得的架構 $(uname -m)"; exit 1 ;; esac
   want=$(printf '%s' "$AGE_PINS" | awk -v a="$arch" '$1 == a { print $2 }')
   mkdir -p "$DIR" && chmod 700 "$DIR" && tmp=$(mktemp -d "$DIR/age.XXXXXXXX") || exit 1
@@ -104,27 +110,24 @@ main() (
   # The staging harness supplies a private directory of already verified release assets.
   case "$BASE" in "$URL"|file:///*) ;; *) echo "roa-tower: 程式來源須與 Tower 相同"; return 1 ;; esac
   [ -z "$GROK" ] || { grok_checkin; return; }
+  [ -z "$REPORT_ONLY" ] || { [ "$NO_REPORT" != --no-report ] || { echo "roa-tower: --report-only 不能和 --no-report 一起用"; return 1; }; report; return; }
   missing=""
-  command -v age >/dev/null 2>&1 || { [ -n "$REPORT_ONLY" ] && [ -x "$DIR/age" ]; } || missing="$missing age"
+  command -v age >/dev/null 2>&1 || missing="$missing age"
   if [ "$(uname -s)" = Darwin ]; then  # Mac（例如 Grok 的雲端機器）：系統的 openssl 是 LibreSSL，驗不了 Ed25519，要 Homebrew 的 OpenSSL 3
-    [ -n "$REPORT_ONLY" ] || [ -x /opt/homebrew/opt/openssl@3/bin/openssl ] || [ -x /usr/local/opt/openssl@3/bin/openssl ] || missing="$missing openssl@3"
+    [ -x /opt/homebrew/opt/openssl@3/bin/openssl ] || [ -x /usr/local/opt/openssl@3/bin/openssl ] || missing="$missing openssl@3"
     if [ -n "$missing" ]; then
       command -v brew >/dev/null 2>&1 || { echo "roa-tower: 沒有 Homebrew，裝不了$missing"; return 1; }
       # shellcheck disable=SC2086
       HOMEBREW_NO_AUTO_UPDATE=1 brew install -q $missing >/dev/null || { echo "roa-tower: brew 裝$missing 失敗"; return 1; }
     fi
   else
-    [ -n "$REPORT_ONLY" ] || command -v openssl >/dev/null 2>&1 || missing="$missing openssl"
-    [ -n "$REPORT_ONLY" ] || [ -x /usr/bin/bwrap ] || missing="$missing bubblewrap"
+    command -v openssl >/dev/null 2>&1 || missing="$missing openssl"
+    [ -x /usr/bin/bwrap ] || missing="$missing bubblewrap"
     if [ -n "$missing" ]; then
-      SUDO=""
-      [ "$(id -u)" = 0 ] || SUDO="sudo -n"
       # shellcheck disable=SC2086
-      $SUDO apt-get update -qq >/dev/null 2>&1 && $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq $missing >/dev/null \
-        || { [ -n "$REPORT_ONLY" ] && [ "$missing" = " age" ] && age_local; } || { echo "roa-tower: apt 裝$missing 失敗"; return 1; }
+      apt_get $missing || { echo "roa-tower: apt 裝$missing 失敗"; return 1; }
     fi
   fi
-  [ -z "$REPORT_ONLY" ] || { [ "$NO_REPORT" != --no-report ] || { echo "roa-tower: --report-only 不能和 --no-report 一起用"; return 1; }; report; return; }
   mkdir -p "$TOWER" && chmod 700 "$TOWER" || return 1
   if [ -f "$TOWER/key" ] && [ "$(cat "$TOWER/url" 2>/dev/null)" != "$URL" ]; then
     echo "roa-tower: 這個目錄已有其他站的 key，請使用獨立 HOME 安裝其他 Tower"
@@ -140,14 +143,17 @@ main() (
   report
 )
 
-report() {  # 回報器和 hook：Claude Code 寫 ~/.claude/settings.json，--codex 寫 $CODEX_HOME/hooks.json
+report() {  # 回報器：先報到再裝 age 和 hook，後面哪步失敗 Mini 的 sessions 也看得到這台（Claude 寫 ~/.claude/settings.json，--codex 寫 ~/.profile）
   mkdir -p "$DIR" && chmod 700 "$DIR" || return 1
   reporter || return 1
   printf '%s\n' "$URL" > "$DIR/url"
-  if [ -n "$CODEX" ]; then python3 "$DIR/report.py" install-codex; else python3 "$DIR/report.py" install; fi || return 1
-  # 裝好就向 Tower 報到一次（Mini 的 tower_client.py sessions 馬上看得到這台、來源）。Claude 的環境此時可能還沒有 key，留給 SessionStart
+  # Claude 的環境此時可能還沒有 key，留給 SessionStart
   if CLOUD_INBOX_HOME="$DIR" CLOUD_INBOX_PLATFORM="${CODEX:+codex}" python3 "$DIR/report.py" checkin install; then echo "roa-tower: 已向 Tower 報到"
   else echo "roa-tower: 還沒向 Tower 報到（$(tail -n 1 "$DIR/report.log" 2>/dev/null | cut -c1-300)）；session 開始時會再報"; fi
+  # Codex 的紀錄不在容器裡（Mini 照 thread 編號向 Codex 讀），不用 age
+  [ -n "$CODEX" ] || command -v age >/dev/null 2>&1 || [ -x "$DIR/age" ] || if [ "$(uname -s)" = Darwin ]; then HOMEBREW_NO_AUTO_UPDATE=1 brew install -q age >/dev/null
+    else apt_get age || age_local; fi || { echo "roa-tower: 裝不了 age"; return 1; }
+  if [ -n "$CODEX" ]; then python3 "$DIR/report.py" install-codex; else python3 "$DIR/report.py" install; fi
 }
 
 grok_checkin() {  # Grok 開機報到：只要 report.py（報到不加密、不需要 age），背景讀 VM metadata 報到與心跳

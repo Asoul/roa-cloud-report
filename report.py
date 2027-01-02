@@ -8,14 +8,14 @@
   report.py status    印出每個檔送到哪裡、最近的紀錄
   report.py install   把 hook 寫進 ~/.claude/settings.json（install.sh 會叫）
   report.py install-codex
-                      Codex 雲端：把 SessionStart（背景報到）、Stop（同步報心跳與送）、SessionEnd（背景送）hook 寫進 $CODEX_HOME/hooks.json
-                      （預設 ~/.codex），在 config.toml 記下這三支的信任雜湊；hook 指令帶 CLOUD_INBOX_HOME=本檔目錄、CLOUD_INBOX_PROJECTS=$CODEX_HOME/sessions
-  report.py stop      Codex 的 Stop hook：先報心跳，再在前景送一次、一律回 0（雲端任務結束後機器可能馬上凍結，背景送會漏最後一輪）
+                      Codex 雲端：在 ~/.profile 加一段，每個 `bash -lc` 指令有 CODEX_THREAD_ID 時在背景跑 tick（Codex 的 agent 在容器外、
+                      ~/.codex 唯讀、容器裡沒有 rollout，hook 和送紀錄都做不到；紀錄由 Mini 照 thread 編號向 Codex 讀）
+  report.py tick      Codex 雲端每個指令：這個 thread 第一次報 start，之後最多 5 分鐘報一次 beat，其餘什麼都不做
   report.py grok-start  Grok 雲端（install.sh --grok，環境的 start 開機時跑）：背景開 grok-watch，讀 VM metadata 報到 agent、
                       一輪進行中每 5 分鐘心跳、一輪結束報 end（README「Grok 開機報到」）
   report.py checkin <install|start|beat|end> [session] [cwd]
                       向 Tower 報到這台機器或這個 session（POST /v1/checkin）：只送平台、機器編號、session、環境名、repo，
-                      不送對話內容。install.sh 裝好時報 install；hook 在 SessionStart 報 start、Stop 報 beat、SessionEnd 報 end
+                      不送對話內容。install.sh 裝好時報 install；Claude 的 hook 在 SessionStart 報 start、Stop 報 beat、SessionEnd 報 end
 
 key：先照舊不帶，雲端環境的 network secret 會在 proxy 補上 X-Inbox-Key。回 401（這個環境沒設 network secret）
 而且有報到換來的 key（~/.roa-tower/key，tower.py enroll 寫的；權限要是 600、自己的檔且同一個 https Tower 才用）就改帶它重送，
@@ -79,9 +79,12 @@ class InboxFull(RuntimeError):
 
 
 def log(message: str) -> None:
-    HOME.mkdir(parents=True, exist_ok=True)
-    with LOG.open("a") as fh:
-        fh.write(f"{datetime.now(timezone.utc).isoformat(timespec='seconds')} {message}\n")
+    try:  # Codex 任務的沙箱可能不准寫 HOME：記不了就算了，不能讓報到失敗
+        HOME.mkdir(parents=True, exist_ok=True)
+        with LOG.open("a") as fh:
+            fh.write(f"{datetime.now(timezone.utc).isoformat(timespec='seconds')} {message}\n")
+    except OSError:
+        pass
 
 
 def load_state() -> dict:
@@ -193,7 +196,11 @@ def enrolled_key() -> str:
 def upload(ciphertext: bytes, key: str, path: str = f"/v1/upload/{TYPE}", content_type: str = "application/octet-stream",
            timeout: int = TIMEOUT) -> tuple[int, str, str]:
     """POST 一次，回傳 (HTTP 狀態碼, body, 錯誤說明)；curl 失敗狀態碼是 0。"""
-    with tempfile.NamedTemporaryFile(dir=HOME, suffix=".age") as fh:
+    try:
+        fh = tempfile.NamedTemporaryFile(dir=HOME, suffix=".age")
+    except OSError:
+        fh = tempfile.NamedTemporaryFile(suffix=".age")
+    with fh:
         fh.write(ciphertext)
         fh.flush()
         config = [f'url = "{security.https_origin(URL)}{path}"', f'data-binary = "@{fh.name}"', f'header = "Content-Type: {content_type}"']
@@ -333,16 +340,15 @@ def repo_of(cwd: str) -> str:
     return m.group(1)[:120] if m else ""
 
 
-def checkin(event: str, session: str = "", cwd: str = "", *, env: str | None = None, repo: str | None = None) -> int:
+def checkin(event: str, session: str = "", cwd: str = "", machine: str = "", *, env: str | None = None, repo: str | None = None) -> int:
     """POST /v1/checkin：報到這台機器（install）或這個 session（start、beat、end）；帶哪把 key 同 post()，失敗只記 log、回 1。
     install 用一次性的機器編號：setup script 的快照會被很多台 VM 共用，state 的 host 要等各台第一次用到才產生。"""
-    HOME.mkdir(parents=True, exist_ok=True)
     if not URL:
         log("checkin：沒有收件匣網址，先跑 install.sh")
         return 1
     if event == "install":
         machine = secrets.token_hex(16)
-    else:
+    elif not machine:
         machine = init_state()["host"]
     body = {"event": event, "platform": PLATFORM, "machine": machine, "session": session[:100],
             "env": (os.environ.get("CLOUD_INBOX_ENV", "") if env is None else env)[:120],
@@ -512,67 +518,50 @@ def install() -> int:
     return 0
 
 
-CODEX_HOOKS = (("SessionStart", "session_start", "hook", 10), ("Stop", "stop", "stop", 120), ("SessionEnd", "session_end", "hook", 3))  # 事件、信任紀錄的事件名、report.py 指令、timeout（SessionEnd 上限 3 秒）
-
-
-def codex_trust(event: str, command: str, timeout: int) -> str:
-    """Codex 的 hook 信任雜湊：宣告轉成 key 排序的緊密 JSON 再算 SHA-256（指令或 timeout 改了就要重記）。"""
-    spec = {"event_name": event, "hooks": [{"async": False, "command": command, "timeout": timeout, "type": "command"}]}
-    return "sha256:" + hashlib.sha256(json.dumps(spec, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+PROFILE_MARK = "# roa-cloud-inbox codex"
+TICK_SECONDS = 300  # 同一個 thread 最多 5 分鐘報一次 beat；我們加的，不是 Asoul 說的：每個指令都報太吵，列表 60 分內有心跳就算跑著
 
 
 def install_codex() -> int:
+    """~/.profile 加（或換掉舊的）一行：Codex 每個指令跑 `bash -lc`，有 CODEX_THREAD_ID 時在背景 tick，輸出全丟掉不卡指令。
+    用 PATH 上的 python3：Codex 的 runtime 換版時 python 的完整路徑會變。"""
     import shlex
 
-    codex = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
-    hooks_path, config_path = codex / "hooks.json", codex / "config.toml"
-    settings = read_settings(hooks_path)
-    if settings is None:
-        return 1
     here = Path(__file__).resolve()
-    prefix = (f"CLOUD_INBOX_PLATFORM=codex CLOUD_INBOX_HOME={shlex.quote(str(here.parent))} CLOUD_INBOX_PROJECTS={shlex.quote(str(codex / 'sessions'))} "
-              f"{shlex.quote(sys.executable)} {shlex.quote(str(here))}")
-    hooks = settings.setdefault("hooks", {})
-    trust = []
-    for event, name, action, timeout in CODEX_HOOKS:
-        command = f"{prefix} {action}"
-        group = add_hook(hooks, event, command, timeout)
-        trust.append((f"{hooks_path.resolve()}:{name}:{group}:0", codex_trust(name, command, timeout)))
+    line = (f'[ -z "${{CODEX_THREAD_ID:-}}" ] || (CLOUD_INBOX_PLATFORM=codex CLOUD_INBOX_HOME={shlex.quote(str(here.parent))} '
+            f'python3 {shlex.quote(str(here))} tick </dev/null >/dev/null 2>&1 &) {PROFILE_MARK}')
+    profile = Path.home() / ".profile"
     try:
-        config = config_path.read_text()
+        kept = [row for row in profile.read_text().splitlines() if not row.endswith(PROFILE_MARK)]
     except FileNotFoundError:
-        config = ""
+        kept = []
     except OSError as e:
-        print(f"無法讀取 {config_path}（{e}）", file=sys.stderr)
+        print(f"無法讀取 {profile}（{e}）", file=sys.stderr)
         return 1
-    for key, digest in trust:
-        header = f'[hooks.state."{key}"]'
-        kept, skip = [], False
-        for row in config.splitlines():
-            if row.strip() == header:
-                skip = True
-                continue
-            if skip and row.lstrip().startswith("["):
-                skip = False
-            if not skip:
-                kept.append(row)
-        config = "\n".join(kept).rstrip("\n") + ("\n\n" if kept else "") + f'{header}\ntrusted_hash = "{digest}"\n'
-    if not write_atomic(hooks_path, json.dumps(settings, indent=2) + "\n") or not write_atomic(config_path, config):
+    if not write_atomic(profile, "\n".join([*kept, line]) + "\n"):
         return 1
-    print(f"Codex hook 已寫入 {hooks_path}，信任紀錄寫入 {config_path}")
+    print(f"Codex 每個指令的報到已寫入 {profile}")
     return 0
 
 
-def stop() -> int:
-    """Codex 的 Stop hook：報心跳、前景送完再讓任務結束；失敗只記 log，不擋 Codex。"""
+def tick() -> int:
+    """Codex 雲端每個指令叫一次：thread 第一次報 start，之後照 TICK_SECONDS 報 beat。機器編號用這台容器的 session，不寫檔也穩定。"""
+    thread = os.environ.get("CODEX_THREAD_ID", "")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,99}", thread):
+        return 0
+    mark = Path(tempfile.gettempdir()) / f"roa-cloud-inbox-{thread}"
     try:
-        _, session, cwd = hook_input()
-        log("hook Stop")
-        checkin("beat", session, cwd)
-        send()
-    except Exception as e:  # noqa: BLE001 - hook 不能讓任務失敗
-        log(f"stop：{type(e).__name__}: {e}")
-    return 0
+        seen = mark.stat().st_mtime
+    except OSError:
+        seen = None
+    if seen is not None and time.time() - seen < TICK_SECONDS:
+        return 0
+    try:
+        mark.touch()
+    except OSError:
+        pass
+    box = os.environ.get("CODEX_CAAS_SESSION_ID") or os.environ.get("CODEX_ENVIRONMENT_ID") or thread
+    return checkin("start" if seen is None else "beat", thread, os.getcwd(), hashlib.sha256(box.encode()).hexdigest()[:32])
 
 
 def status() -> int:
@@ -584,7 +573,7 @@ def status() -> int:
 
 
 if __name__ == "__main__":
-    commands = {"hook": hook, "send": send, "retry": retry, "status": status, "install": install, "install-codex": install_codex, "stop": stop,
+    commands = {"hook": hook, "send": send, "retry": retry, "status": status, "install": install, "install-codex": install_codex, "tick": tick,
                 "grok-start": grok_start, "grok-watch": grok_watch}
     if len(sys.argv) in (3, 4, 5) and sys.argv[1] == "checkin" and sys.argv[2] in ("install", *CHECKIN_EVENTS.values()):
         sys.exit(checkin(*sys.argv[2:]))

@@ -30,7 +30,7 @@ TOWER="$HOME/.roa-tower"
 # 下載的檔要和這裡的 SHA-256 一樣才裝（scripts/pin.py 寫）。這個檔自己的 SHA-256 在 Mini 給的那句話裡，先核對再執行
 PINS='
 release.py 71c7589decd48cb783887504d7d34c6af889f5274014081e3cd2b797d47c021d
-report.py 9a6aa71149f1fda5613c6834b45e1292bd9b8c6883d2971c60c05e4230239005
+report.py 9529e30280efc0ddf756fe279a6454b26310d1b962b17de1f1a525e7fb578ff4
 tower.py 77c28b2355fddf978d4f491f1e03d9fe63b01e74782d9199c6b29befee02e387
 tower_agent.py fc9d8e9b841b302601af025116871118cd8d25d685c67c635d94ee98552fa361
 tower_chat.py f6bf9099b06260c7d81d2af14c1554c5e7eec30529c1e943e2539c8348430bf0
@@ -38,6 +38,13 @@ tower_desktop.py 77f36c9201ab0dda4767eed6c5a491a571f69de8d65891e0b70a43f0a45b79b
 tower_runs.py 494cd474ed030b52dd343b5e3c250ef665452ffc3f13dcd2ab45f7367e4359cc
 tower_security.py a9b2bf82c4626d53af513c13324349dbbc84f804b4f4a301dea5bfd555265ad0
 tower_unpack.py 3530de4baf1005596157846779cabcd2a412ff2efc5f002d71f9c9dbd5f1c71f
+'
+
+# 只回報、又沒 root 裝不了 age 時（Codex 雲端容器是 uid 1000、沒有 sudo）從官方發行包裝；雜湊是 GitHub release 的 digest，Mini 下載核對過
+AGE_VERSION=v1.4.0
+AGE_PINS='
+amd64 63d2f666efd5456eff86c956449ecb322f2b6eb6c5a5af4714ebb318650867cd
+arm64 2d6f8a8c3eb30f365103993601a71fce71e57eeccf6a4c43c42192f899eab436
 '
 
 sha256() {
@@ -76,12 +83,23 @@ reporter() (  # 回報器用自己核對過的暫存檔，不從可能已換版�
   fetch tower_security.py "$new/tower_security.py" && fetch report.py "$new/report.py" && swap "$DIR" tower_security.py report.py
 )
 
+age_local() (  # 沒 root、沒 sudo 的 Linux（Codex 雲端容器）：從 GitHub 官方發行包裝到回報程式旁邊，雜湊和這裡釘的（release 的 digest）一樣才用
+  case "$(uname -m)" in x86_64|amd64) arch=amd64 ;; aarch64|arm64) arch=arm64 ;; *) echo "roa-tower: 不認得的架構 $(uname -m)"; exit 1 ;; esac
+  want=$(printf '%s' "$AGE_PINS" | awk -v a="$arch" '$1 == a { print $2 }')
+  mkdir -p "$DIR" && chmod 700 "$DIR" && tmp=$(mktemp -d "$DIR/age.XXXXXXXX") || exit 1
+  trap 'rm -rf "$tmp"' EXIT
+  curl -q -fsSL --max-time 120 --proto '=https' --proto-redir '=https' -o "$tmp/age.tgz" \
+    "https://github.com/FiloSottile/age/releases/download/$AGE_VERSION/age-$AGE_VERSION-linux-$arch.tar.gz" || exit 1
+  [ "$(sha256 "$tmp/age.tgz")" = "$want" ] || { echo "roa-tower: age 發行包的 SHA-256 不符，不裝"; exit 1; }
+  tar -xzf "$tmp/age.tgz" -C "$tmp" age/age && chmod 755 "$tmp/age/age" && mv "$tmp/age/age" "$DIR/age" && echo "roa-tower: age 裝在 $DIR/age"
+)
+
 main() (
   case "$URL" in https://*) ;; *) echo "roa-tower: 需要 HTTPS Tower 網址"; return 1 ;; esac
   # The staging harness supplies a private directory of already verified release assets.
   case "$BASE" in "$URL"|file:///*) ;; *) echo "roa-tower: 程式來源須與 Tower 相同"; return 1 ;; esac
   missing=""
-  command -v age >/dev/null 2>&1 || missing="$missing age"
+  command -v age >/dev/null 2>&1 || { [ -n "$REPORT_ONLY" ] && [ -x "$DIR/age" ]; } || missing="$missing age"
   if [ "$(uname -s)" = Darwin ]; then  # Mac（例如 Grok 的雲端機器）：系統的 openssl 是 LibreSSL，驗不了 Ed25519，要 Homebrew 的 OpenSSL 3
     [ -n "$REPORT_ONLY" ] || [ -x /opt/homebrew/opt/openssl@3/bin/openssl ] || [ -x /usr/local/opt/openssl@3/bin/openssl ] || missing="$missing openssl@3"
     if [ -n "$missing" ]; then
@@ -96,8 +114,8 @@ main() (
       SUDO=""
       [ "$(id -u)" = 0 ] || SUDO="sudo -n"
       # shellcheck disable=SC2086
-      $SUDO apt-get update -qq >/dev/null && $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq $missing >/dev/null \
-        || { echo "roa-tower: apt 裝$missing 失敗"; return 1; }
+      $SUDO apt-get update -qq >/dev/null 2>&1 && $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq $missing >/dev/null \
+        || { [ -n "$REPORT_ONLY" ] && [ "$missing" = " age" ] && age_local; } || { echo "roa-tower: apt 裝$missing 失敗"; return 1; }
     fi
   fi
   [ -z "$REPORT_ONLY" ] || { [ "$NO_REPORT" != --no-report ] || { echo "roa-tower: --report-only 不能和 --no-report 一起用"; return 1; }; report; return; }

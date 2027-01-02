@@ -57,6 +57,7 @@ PROJECTS = Path(os.environ.get("CLOUD_INBOX_PROJECTS") or Path.home() / ".claude
 STATE = HOME / "state.json"
 LOG = HOME / "report.log"
 URL_FILE = HOME / "url"  # install.sh 寫入的收件匣網址
+LOCAL_AGE = Path(__file__).resolve().parent / "age"  # 沒 root 裝不了系統 age 時，install.sh 從官方發行包放在本檔旁邊
 PLATFORM = os.environ.get("CLOUD_INBOX_PLATFORM", "")  # 報到時帶；Codex 的 hook 指令帶 codex，其餘是 claude
 PLATFORM = PLATFORM if PLATFORM in ("claude", "codex") else "claude"
 AUTH = HOME / "auth"  # "key-file"：這個環境沒有 network secret，改帶報到的 key
@@ -257,7 +258,8 @@ def retry() -> int:
 
 def send(*, retrying: bool = False) -> int:
     HOME.mkdir(parents=True, exist_ok=True)
-    if not shutil.which("age") or not shutil.which("curl") or not URL:
+    age = shutil.which("age") or (str(LOCAL_AGE) if os.access(LOCAL_AGE, os.X_OK) else "")
+    if not age or not shutil.which("curl") or not URL:
         log("找不到 age、curl 或收件匣網址，先跑 install.sh")
         return 1
     with (HOME / "send.lock").open("w") as lock:
@@ -277,7 +279,7 @@ def send(*, retrying: bool = False) -> int:
             before = sent
             for group in batches(pending(state)):
                 plain = bundle(state["host"], group)
-                done = subprocess.run(["age", "-r", PUBLIC_KEY], input=plain, capture_output=True, timeout=TIMEOUT)
+                done = subprocess.run([age, "-r", PUBLIC_KEY], input=plain, capture_output=True, timeout=TIMEOUT)
                 if done.returncode:
                     log(f"age 加密失敗：{done.stderr.decode(errors='replace')[:200]}")
                     return 1

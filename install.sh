@@ -143,17 +143,30 @@ main() (
   report
 )
 
+RUN=""; [ -z "$REPORT_ONLY" ] || RUN=$(od -An -N6 -tx1 /dev/urandom 2>/dev/null | tr -dc 0-9a-f)
+ilog() {  # ilog <步驟> <true|false> [錯誤碼]：安裝紀錄（POST /v1/install-log，不用 key、只收固定格式），只給 --report-only；送不到不影響安裝
+  [ -n "$REPORT_ONLY" ] || return 0
+  curl -q -fsS --max-time 10 --proto '=https' -o /dev/null -H 'Content-Type: application/json' \
+    -d "{\"platform\":\"$([ -n "$CODEX" ] && echo codex || echo claude)\",\"step\":\"$1\",\"ok\":$2,\"code\":\"${3:-}\",\"key\":$([ -n "${CLOUD_INBOX_KEY:-}" ] && echo true || echo false),\"run\":\"$RUN\"}" \
+    "$URL/v1/install-log" >/dev/null 2>&1 || true
+}
+
 report() {  # 回報器：先報到再裝 age 和 hook，後面哪步失敗 Mini 的 sessions 也看得到這台（Claude 寫 ~/.claude/settings.json，--codex 寫 ~/.profile）
-  mkdir -p "$DIR" && chmod 700 "$DIR" || return 1
-  reporter || return 1
+  ilog start true "$([ -n "${CLOUD_INBOX_KEY:-}" ] || echo no_key)"
+  mkdir -p "$DIR" && chmod 700 "$DIR" || { ilog report_py false not_writable; return 1; }
+  reporter || { ilog report_py false download; return 1; }
   printf '%s\n' "$URL" > "$DIR/url"
+  ilog report_py true
   # Claude 的環境此時可能還沒有 key，留給 SessionStart
-  if CLOUD_INBOX_HOME="$DIR" CLOUD_INBOX_PLATFORM="${CODEX:+codex}" python3 "$DIR/report.py" checkin install; then echo "roa-tower: 已向 Tower 報到"
-  else echo "roa-tower: 還沒向 Tower 報到（$(tail -n 1 "$DIR/report.log" 2>/dev/null | cut -c1-300)）；session 開始時會再報"; fi
+  if CLOUD_INBOX_HOME="$DIR" CLOUD_INBOX_PLATFORM="${CODEX:+codex}" python3 "$DIR/report.py" checkin install; then echo "roa-tower: 已向 Tower 報到"; ilog checkin true
+  else echo "roa-tower: 還沒向 Tower 報到（$(tail -n 1 "$DIR/report.log" 2>/dev/null | cut -c1-300)）；session 開始時會再報"
+    ilog checkin false "$(tail -n 1 "$DIR/report.log" 2>/dev/null | sed -n 's/.*HTTP \([0-9][0-9][0-9]\).*/http_\1/p')"; fi
   # Codex 的紀錄不在容器裡（Mini 照 thread 編號向 Codex 讀），不用 age
   [ -n "$CODEX" ] || command -v age >/dev/null 2>&1 || [ -x "$DIR/age" ] || if [ "$(uname -s)" = Darwin ]; then HOMEBREW_NO_AUTO_UPDATE=1 brew install -q age >/dev/null
-    else apt_get age || age_local; fi || { echo "roa-tower: 裝不了 age"; return 1; }
-  if [ -n "$CODEX" ]; then python3 "$DIR/report.py" install-codex; else python3 "$DIR/report.py" install; fi
+    else apt_get age || age_local; fi || { echo "roa-tower: 裝不了 age"; ilog age false; return 1; }
+  if [ -n "$CODEX" ]; then python3 "$DIR/report.py" install-codex || { ilog profile false; return 1; }; ilog profile true
+  else python3 "$DIR/report.py" install || { ilog hook false; return 1; }; ilog hook true; fi
+  ilog done true
 }
 
 grok_checkin() {  # Grok 開機報到：只要 report.py（報到不加密、不需要 age），背景讀 VM metadata 報到與心跳
